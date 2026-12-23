@@ -1,0 +1,120 @@
+from pathlib import Path
+import re, unittest
+class TrayContract(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.s = Path('proxy-recovery-tray.ps1').read_text(encoding='utf-8-sig')
+    def test_autorun_interactive_logon_not_periodic(self):
+        self.assertIn('New-ScheduledTaskTrigger -AtLogOn', self.s)
+        self.assertIn('-LogonType Interactive', self.s)
+        self.assertNotRegex(self.s, r'(?i)\bRepetitionInterval\b')
+        self.assertNotRegex(self.s, r'(?i)-Schedule\s+MINUTE')
+    def test_distinct_existing_dns_task_and_tray_task(self):
+        self.assertIn("$taskName = 'AG Unlocker DNS'", self.s)
+        self.assertIn("$trayTaskName = 'AG Unlocker Proxy Recovery Tray'", self.s)
+    def test_tray_keeps_recovery_manual(self):
+        self.assertIn('System.Windows.Forms.NotifyIcon', self.s)
+        self.assertIn("Start-TrayAction 'Recover'", self.s)
+        self.assertIn("Start-TrayAction 'Check'", self.s)
+        self.assertIn("'Install'", self.s)
+        self.assertIn("'Tray'", self.s)
+        self.assertIn("'Uninstall'", self.s)
+    def test_preserves_original_proxy_values(self):
+        self.assertIn("$upstream = '127.0.0.1:3067'", self.s)
+        self.assertIn("$localProxy = 'http://127.0.0.1:53129'", self.s)
+        self.assertIn("Stop-ScheduledTask -TaskName $taskName", self.s)
+        self.assertIn("Start-ScheduledTask -TaskName $taskName", self.s)
+    def test_nonmutating_check_is_separate(self):
+        block = self.s.split('function Invoke-CheckOnly {')[1].split('function Invoke-Recovery {')[0]
+        self.assertIn('Test-Proxy',block)
+        self.assertNotIn('Stop-ScheduledTask',block)
+        self.assertNotIn('WriteAllText',block)
+    def test_install_once_and_explicit_recovery_modes(self):
+        self.assertIn('Register-ScheduledTask', self.s)
+        self.assertIn("switch ($Mode)", self.s)
+        self.assertIn("[Threading.Mutex]",self.s)
+    def test_owner_resolves_short_qualified_and_sid_forms(self):
+        self.assertIn('function Test-CurrentTaskOwner', self.s)
+        self.assertIn('Translate([Security.Principal.SecurityIdentifier])', self.s)
+        self.assertIn('Test-CurrentTaskOwner $existing.Principal.UserId', self.s)
+        self.assertIn('Test-CurrentTaskOwner $candidate.Principal.UserId', self.s)
+        self.assertNotIn("$owner -eq $identity.Name -or $owner -eq $ownerSid", self.s)
+        self.assertNotIn("KELLTOMAL", self.s.upper())
+    def test_legacy_scan_does_not_parse_untrusted_execute_as_path(self):
+        block = self.s.split('function Disable-LegacyRecoveryTasks {')[1].split('function Install-Tray {')[0]
+        self.assertNotIn('GetFileNameWithoutExtension', block)
+        self.assertIn("if ($actions.Count -ne 1)", block)
+        self.assertIn("[string]$actions[0].Execute", block)
+        self.assertLess(block.index('$arguments -notmatch $pathPattern'), block.index('Test-CurrentTaskOwner'))
+    def test_branded_tray_icons_and_name(self):
+        self.assertIn("Gemini Proxy Fix", self.s)
+        self.assertIn("FromBase64String", self.s)
+        self.assertNotIn("[Drawing.SystemIcons]", self.s)
+        self.assertTrue(Path('icon.svg').is_file())
+        self.assertTrue(Path('icon.ico').is_file())
+    def test_about_menu_describes_purpose(self):
+        self.assertIn('ⓘ О программе', self.s)
+        self.assertIn('Karing', self.s)
+        self.assertIn('AI Unlocker DNS', self.s)
+        self.assertIn('вручную', self.s)
+    def test_left_and_right_click_use_same_menu(self):
+        self.assertIn('Add_MouseClick', self.s)
+        self.assertIn('MouseButtons]::Left', self.s)
+        self.assertIn('$script:tray.ContextMenuStrip = $script:menu',self.s)
+        self.assertIn('$script:menu.Show(', self.s)
+    def test_menu_has_visual_hierarchy(self):
+        self.assertIn('GeminiMenuColors', self.s)
+        self.assertIn('ShowImageMargin = $false', self.s)
+        self.assertIn('Karing → AI Unlocker', self.s)
+        self.assertIn('ToolStripLabel',self.s)
+    def test_icon_uses_distinct_full_tile_status_colors(self):
+        for file,color in [('icon.svg','#418DFF'),('icon-ok.svg','#23D995'),('icon-warning.svg','#FFC14B')]:
+            self.assertIn('fill="'+color+'"', Path(file).read_text())
+    def test_gui_launcher_avoids_console_and_tracks_tray_lifetime(self):
+        self.assertIn('-OutputType WindowsApplication',self.s)
+        self.assertIn('CreateNoWindow = true',self.s)
+        self.assertIn('UseShellExecute = false',self.s)
+        self.assertIn('child.WaitForExit()',self.s)
+        self.assertIn('New-ScheduledTaskAction -Execute $launcherPath',self.s)
+        self.assertIn('$legacyAction',self.s)
+        self.assertIn('$guiAction',self.s)
+        self.assertIn('CreateNoWindow = $true',self.s)
+    def test_upstream_is_configurable_in_tray_menu(self):
+        self.assertIn('ToolStripTextBox',self.s)
+        self.assertIn('Сохранить прокси',self.s)
+        self.assertIn('function Normalize-LocalProxy',self.s)
+        self.assertIn('proxy-recovery-tray.config.json',self.s)
+        self.assertIn('$script:explicitUpstream',self.s)
+        self.assertIn('$routeChanged',self.s)
+    def test_worker_result_utf8_and_menu_remains_open(self):
+        self.assertIn('Get-Content -LiteralPath $script:workerResult -Raw -Encoding UTF8',self.s)
+        self.assertIn('Add_Closing',self.s)
+        self.assertIn('ToolStripDropDownCloseReason]::ItemClicked',self.s)
+        self.assertIn('$eventArgs.Cancel = $true',self.s)
+        self.assertIn('$script:statusDetail',self.s)
+    def test_help_has_graphical_client_tabs(self):
+        self.assertIn('function Show-HelpWindow',self.s)
+        self.assertIn('Windows.Forms.Form',self.s)
+        self.assertIn('ShowDialog()',self.s)
+        self.assertIn('Karing',self.s)
+        self.assertIn('Hoss',self.s)
+    def test_log_prefers_notepad_plus_plus_live_monitoring(self):
+        self.assertIn('function Find-NotepadPlusPlus',self.s)
+        self.assertIn('function Open-RecoveryLog',self.s)
+        self.assertIn('-multiInst -nosession -monitor',self.s)
+        self.assertIn('notepad++.exe',self.s)
+        self.assertIn('notepad.exe',self.s)
+        self.assertIn('Open-RecoveryLog',self.s)
+    def test_github_release_updates_require_user_approval_and_integrity(self):
+        self.assertIn('Start-GitHubUpdateCheck',self.s)
+        self.assertIn('github-update.ps1',self.s)
+        self.assertIn('update-source.json',self.s)
+        updater=Path('github-update.ps1').read_text(encoding='utf-8-sig')
+        self.assertIn('releases/latest',updater)
+        self.assertIn('Show-UpdatePrompt',updater)
+        self.assertIn('Get-FileHash',updater)
+        self.assertIn('SHA256',updater)
+        self.assertIn('WaitForExit',updater)
+        self.assertIn('version.json',updater)
+        self.assertTrue(Path('.github/workflows/release.yml').is_file())
+if __name__ == '__main__': unittest.main()

@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" fill="none">
+  <title>Gemini Proxy Fix</title>
+  <rect x="2.5" y="2.5" width="59" height="59" rx="14" fill="#23D995" stroke="#12203A" stroke-width="2"/>
+  <rect x="5" y="5" width="54" height="54" rx="12" stroke="#FFFFFF" stroke-opacity=".24" stroke-width="1.5"/>
+  <g stroke="#12203A" stroke-width="5" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M48 26A17 17 0 0 0 18.5 20"/>
+    <path d="M18 11.5v9h9"/>
+    <path d="M16 38A17 17 0 0 0 45.5 44"/>
+    <path d="M46 52.5v-9h-9"/>
+  </g>
+  <path d="m23 32 6 6 13-14" stroke="#12203A" stroke-width="5.7" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

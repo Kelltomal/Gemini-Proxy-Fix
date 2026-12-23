@@ -1,0 +1,9 @@
+dist/
+__pycache__/
+*.log
+*.previous
+*.tmp
+*.exe
+*.zip
+*.config.json
+*.github.json
