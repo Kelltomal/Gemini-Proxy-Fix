@@ -1,0 +1,26 @@
+name: Release Gemini Proxy Fix
+on:
+  push:
+    tags:
+      - 'v*'
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check source structure
+        run: python3 check_structure.py
+      - name: Build release archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 build-release.py "$GITHUB_REF_NAME" "$GITHUB_REPOSITORY"
+      - name: Publish tagged release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh release create "$GITHUB_REF_NAME" "dist/Gemini-Proxy-Fix-$GITHUB_REF_NAME.zip" --verify-tag --title "Gemini Proxy Fix $GITHUB_REF_NAME" --generate-notes
