@@ -1,4 +1,4 @@
-﻿# Gemini Proxy Fix 1.8 — Windows PowerShell 5.1 / Windows 11
+﻿# Gemini Proxy Fix — Windows PowerShell 5.1 / Windows 11
 # Install registers this file for the current user's interactive logon, no periodic repair.
 [CmdletBinding()]
 param(
@@ -8,9 +8,9 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $appName = 'Gemini Proxy Fix'
-$appVersion = '1.8.0'
+$appVersion = '1.8.1'
 $githubConfigPath = Join-Path (Join-Path $env:LOCALAPPDATA 'AGUnlocker') 'proxy-recovery-tray.github.json'
-$appTooltip = 'Gemini Proxy Fix | HTTP-прокси + AI Unlocker'
+$appTooltip = 'Gemini Proxy Fix | HTTP proxy + AI Unlocker'
 if ($env:OS -ne 'Windows_NT') { throw 'Windows is required.' }
 $root = Join-Path $env:LOCALAPPDATA 'AGUnlocker'
 $installedScript = Join-Path $root 'proxy-recovery-tray.ps1'
@@ -30,15 +30,37 @@ $ownerSid = $identity.User.Value
 $taskPath = '\'
 
 
+
+$languagePath = Join-Path $root 'gemini-ui-language.json'
+$script:languageChoice = 'auto'
+$script:uiLanguage = 'en'
+function Read-UiLanguage {
+    $script:languageChoice = 'auto'
+    try {
+        if (Test-Path -LiteralPath $languagePath) {
+            $saved = Get-Content -LiteralPath $languagePath -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($saved.language -in @('auto','en','ru')) { $script:languageChoice = [string]$saved.language }
+        }
+    } catch {}
+    $script:uiLanguage = if ($script:languageChoice -eq 'auto') {
+        if ([Globalization.CultureInfo]::CurrentUICulture.TwoLetterISOLanguageName -eq 'ru') { 'ru' } else { 'en' }
+    } else { $script:languageChoice }
+}
+function Tr([string]$russian,[string]$english) {
+    if ($script:uiLanguage -eq 'ru') { return $russian }
+    return $english
+}
+Read-UiLanguage
+
 function Normalize-LocalProxy([string]$value) {
     $value = $value.Trim()
     if ($value -match '^\d{1,5}$') { $value = '127.0.0.1:' + $value }
     if ($value -notmatch '^(?:http://)?(?:127\.0\.0\.1|localhost):(\d{1,5})/?$') {
-        throw 'Укажи локальный HTTP-прокси: 127.0.0.1:порт.'
+        throw (Tr 'Укажи локальный HTTP-прокси: 127.0.0.1:порт.' 'Enter a local HTTP proxy: 127.0.0.1:port.')
     }
     $port = [int]$Matches[1]
     if ($port -lt 1 -or $port -gt 65535 -or $port -in @(53129,53130)) {
-        throw 'Некорректный порт. 53129 и 53130 заняты AI Unlocker.'
+        throw (Tr 'Некорректный порт. 53129 и 53130 заняты AI Unlocker.' 'Invalid port. Ports 53129 and 53130 are reserved by AI Unlocker.')
     }
     return ('127.0.0.1:' + $port)
 }
@@ -51,7 +73,7 @@ function Read-ProxySelection {
             $config = Get-Content -LiteralPath $configPath -Raw -Encoding UTF8 | ConvertFrom-Json
             $script:upstream = Normalize-LocalProxy ([string]$config.upstream)
             $script:explicitUpstream = $true
-        } catch { $script:configError = 'Не удалось прочитать настройку HTTP-прокси. Сохрани корректный адрес в меню.' }
+        } catch { $script:configError = (Tr 'Не удалось прочитать настройку HTTP-прокси. Сохрани корректный адрес в меню.' 'Cannot read the HTTP proxy setting. Save a valid address in the menu.') }
     }
 }
 function Save-ProxySelection([string]$value) {
@@ -87,8 +109,8 @@ function Invoke-CheckOnly {
     if ($script:configError) { return (New-Result $false $script:configError) }
     $upstreamOK = Test-Proxy ('http://' + $upstream)
     $local = (Test-Port 53129) -and (Test-Proxy $localProxy)
-    $k = if ($upstreamOK) { 'OK' } else { 'нет связи' }
-    $l = if ($local) { 'OK' } else { 'нет связи' }
+    $k = if ($upstreamOK) { 'OK' } else { (Tr 'нет связи' 'unreachable') }
+    $l = if ($local) { 'OK' } else { (Tr 'нет связи' 'unreachable') }
     if ($script:explicitUpstream -and $upstreamOK -and $local) {
         try {
             $current = Get-Content -LiteralPath (Join-Path $root 'settings.json') -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -96,18 +118,18 @@ function Invoke-CheckOnly {
             $upstreamFile = Join-Path $root 'upstream.txt'
             if ($configured -ne $upstream -or -not $current.own_proxy_enabled -or -not (Test-Path -LiteralPath $upstreamFile) -or
                 (Get-Content -LiteralPath $upstreamFile -Raw).Trim() -ne $upstream) {
-                return (New-Result $false 'Выбранный HTTP-прокси доступен, но адрес AI Unlocker отличается. Нажми «Восстановить прокси».')
+                return (New-Result $false (Tr 'Выбранный HTTP-прокси доступен, но адрес AI Unlocker отличается. Нажми «Восстановить прокси».' 'The selected HTTP proxy is reachable, but AI Unlocker uses a different address. Select Restore proxy.'))
             }
-        } catch { return (New-Result $false 'HTTP-прокси доступен, но настройка AI Unlocker не подтверждена. Нажми «Восстановить прокси».') }
+        } catch { return (New-Result $false (Tr 'HTTP-прокси доступен, но настройка AI Unlocker не подтверждена. Нажми «Восстановить прокси».' 'The HTTP proxy is reachable, but the AI Unlocker configuration could not be verified. Select Restore proxy.')) }
     }
-    return (New-Result ($upstreamOK -and $local) "HTTP-прокси ${upstream}: $k; AG Unlocker 53129: $l")
+    return (New-Result ($upstreamOK -and $local) (Tr "HTTP-прокси ${upstream}: $k; AG Unlocker 53129: $l" "HTTP proxy ${upstream}: $k; AG Unlocker 53129: $l"))
 }
 function Invoke-Recovery {
     # The original recovery procedure, invoked only on demand.
     if ($script:configError) { return (New-Result $false $script:configError) }
     $task = Get-ScheduledTask -TaskName $taskName
     if ($task.State -ne 'Running') {
-        return (New-Result $false 'AG Unlocker DNS не запущен. Сначала запусти AI Unlocker.')
+        return (New-Result $false (Tr 'AG Unlocker DNS не запущен. Сначала запусти AI Unlocker.' 'AG Unlocker DNS is not running. Start AI Unlocker first.'))
     }
     $settingsPath = Join-Path $root 'settings.json'
     $settings = Get-Content -LiteralPath $settingsPath -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -116,7 +138,7 @@ function Invoke-Recovery {
         try { $sameProxy = ((Normalize-LocalProxy ([string]$settings.own_proxy)) -eq $upstream) } catch {}
     }
     if ($settings.own_proxy -and -not $sameProxy -and -not $script:explicitUpstream) {
-        return (New-Result $false 'В AI Unlocker выбран другой прокси. Укажи его адрес в меню и сохрани.')
+        return (New-Result $false (Tr 'В AI Unlocker выбран другой прокси. Укажи его адрес в меню и сохрани.' 'AI Unlocker is configured for a different proxy. Enter its address in the menu and save it.'))
     }
     $upstreamPath = Join-Path $root 'upstream.txt'
     $hasUpstream = (Test-Path -LiteralPath $upstreamPath) -and ((Get-Content -LiteralPath $upstreamPath -Raw).Trim() -eq $upstream)
@@ -125,7 +147,7 @@ function Invoke-Recovery {
     $portHealthy = Test-Port 53129
     # A manual repair must really check the upstream; never mutate it if unreachable.
     if (-not (Test-Proxy ('http://' + $upstream))) {
-        return (New-Result $false "HTTP-прокси $upstream недоступен. Настройки AG Unlocker не изменены.")
+        return (New-Result $false (Tr "HTTP-прокси $upstream недоступен. Настройки AG Unlocker не изменены." "HTTP proxy $upstream is unreachable. AG Unlocker settings were not changed."))
     }
     if (-not $settingsHealthy) {
         # Add missing JSON properties for installations with older settings schemas.
@@ -146,11 +168,11 @@ function Invoke-Recovery {
         Write-RecoveryLog 'Restored local upstream and DNS settings.'
     }
     if (-not $routeChanged -and $portHealthy -and (Test-Proxy $localProxy)) {
-        return (New-Result $true 'Прокси 53129 доступен (HTTP 401 без авторизации).')
+        return (New-Result $true (Tr 'Прокси 53129 доступен (HTTP 401 без авторизации).' 'Proxy 53129 is reachable (HTTP 401 without authentication).'))
     }
     if (-not $routeChanged -and $portHealthy) {
         Start-Sleep -Seconds 2
-        if (Test-Proxy $localProxy) { return (New-Result $true 'Прокси 53129 доступен.') }
+        if (Test-Proxy $localProxy) { return (New-Result $true (Tr 'Прокси 53129 доступен.' 'Proxy 53129 is reachable.')) }
     }
     Write-RecoveryLog 'Restarting DNS task after confirmed proxy failure or requested upstream change.'
     Stop-ScheduledTask -TaskName $taskName
@@ -167,9 +189,9 @@ function Invoke-Recovery {
     } finally { Start-ScheduledTask -TaskName $taskName }
     Start-Sleep -Seconds 4
     if ((Test-Port 53129) -and (Test-Proxy $localProxy)) {
-        return (New-Result $true 'Прокси восстановлен. Google отвечает HTTP 401 без авторизации.')
+        return (New-Result $true (Tr 'Прокси восстановлен. Google отвечает HTTP 401 без авторизации.' 'Proxy restored. Google responds with HTTP 401 without authentication.'))
     }
-    return (New-Result $false 'Прокси ещё недоступен. Проверь AI Unlocker и при необходимости повтори восстановление.')
+    return (New-Result $false (Tr 'Прокси ещё недоступен. Проверь AI Unlocker и при необходимости повтори восстановление.' 'The proxy is still unreachable. Check AI Unlocker and retry if necessary.'))
 }
 function Test-CurrentTaskOwner([string]$owner) {
     if ([string]::IsNullOrWhiteSpace($owner)) { return $false }
@@ -267,7 +289,7 @@ internal static class GeminiProxyFixLauncher {
     $tempExe = Join-Path $root ('gemini-launcher-' + [Guid]::NewGuid().ToString('N') + '.exe')
     try {
         Add-Type -TypeDefinition $launcherSource -Language CSharp -ReferencedAssemblies 'System.dll','System.Windows.Forms.dll' -OutputAssembly $tempExe -OutputType WindowsApplication -ErrorAction Stop | Out-Null
-        if (-not (Test-Path -LiteralPath $tempExe -PathType Leaf)) { throw 'Не удалось собрать GUI-лаунчер.' }
+        if (-not (Test-Path -LiteralPath $tempExe -PathType Leaf)) { throw (Tr 'Не удалось собрать GUI-лаунчер.' 'Could not build the GUI launcher.') }
         if (Test-Path -LiteralPath $launcherPath) {
             Copy-Item -LiteralPath $launcherPath -Destination ($launcherPath + '.previous') -Force
         }
@@ -277,16 +299,16 @@ internal static class GeminiProxyFixLauncher {
 
 function Install-Tray {
     if (-not (Test-Path -LiteralPath (Join-Path $root 'settings.json') -PathType Leaf)) {
-        throw 'AI Unlocker не установлен или отсутствует settings.json. Сначала запусти AI Unlocker.'
+        throw (Tr 'AI Unlocker не установлен или отсутствует settings.json. Сначала запусти AI Unlocker.' 'AI Unlocker is not installed or settings.json is missing. Start AI Unlocker first.')
     }
     $existing = Get-OwnedTrayTask
     if ($null -ne $existing -and $existing.State -eq 'Running') {
-        throw 'Перед обновлением закрой старую иконку через ПКМ → Выход, затем снова запусти Install.cmd.'
+        throw (Tr 'Перед обновлением закрой старую иконку через ПКМ → Выход, затем снова запусти Install.cmd.' 'Before updating, close the old tray app using Exit, then run Install.cmd again.')
     }
     $sourceDirectory = Split-Path -Parent $PSCommandPath
     $updaterSource = Join-Path $sourceDirectory 'github-update.ps1'
     $updaterTarget = Join-Path $root 'github-update.ps1'
-    if (-not (Test-Path -LiteralPath $updaterSource -PathType Leaf)) { throw 'Не найден github-update.ps1 рядом с установщиком.' }
+    if (-not (Test-Path -LiteralPath $updaterSource -PathType Leaf)) { throw (Tr 'Не найден github-update.ps1 рядом с установщиком.' 'github-update.ps1 was not found next to the installer.') }
     Install-GuiLauncher
     if ($updaterSource -ne $updaterTarget) {
         if (Test-Path -LiteralPath $updaterTarget) { Copy-Item -LiteralPath $updaterTarget -Destination ($updaterTarget + '.previous') -Force }
@@ -333,7 +355,7 @@ function Invoke-Worker([string]$action) {
     try {
         try { $acquired = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $acquired = $true }
         if (-not $acquired) {
-            $result = New-Result $false 'Уже выполняется другая операция.'
+            $result = New-Result $false (Tr 'Уже выполняется другая операция.' 'Another operation is already running.')
         } else {
             if ($action -eq 'Check') { $result = Invoke-CheckOnly }
             else { $result = Invoke-Recovery }
@@ -341,7 +363,7 @@ function Invoke-Worker([string]$action) {
             Write-RecoveryLog ($action + ': ' + $result.message)
         }
     } catch {
-        $result = New-Result $false ('Ошибка: ' + $_.Exception.Message)
+        $result = New-Result $false ((Tr 'Ошибка: ' 'Error: ') + $_.Exception.Message)
         try { Write-RecoveryLog ('Recovery error: ' + $_.Exception.GetType().Name) } catch {}
     } finally {
         if ($acquired) { $mutex.ReleaseMutex() }
@@ -1810,8 +1832,8 @@ function Set-TrayStatus([string]$message,[string]$state,[string]$detail = '') {
 }
 
 function Show-TrayResult([string]$message, [bool]$ok) {
-    if ($ok) { Set-TrayStatus 'Последняя операция успешна' 'ok' $message }
-    else { Set-TrayStatus 'Требуется проверка' 'warning' $message }
+    if ($ok) { Set-TrayStatus (Tr 'Последняя операция успешна' 'Last operation successful') 'ok' $message }
+    else { Set-TrayStatus (Tr 'Требуется проверка' 'Attention required') 'warning' $message }
     $script:tray.Icon = if ($ok) { $script:iconOK } else { $script:iconWarning }
     $script:tray.BalloonTipTitle = $appName
     $script:tray.BalloonTipText = $message
@@ -1823,13 +1845,14 @@ function Set-TrayBusy([bool]$busy) {
     $script:recoverItem.Enabled = -not $busy
     $script:exitItem.Enabled = (-not $busy -and $null -eq $script:updateWorker)
     $script:disableItem.Enabled = -not $busy
+    $script:languageItem.Enabled = -not $busy
     $script:proxyInput.Enabled = -not $busy
     $script:saveProxyItem.Enabled = -not $busy
 }
 function Start-TrayAction([string]$action) {
     if ($null -ne $script:worker) { return }
     Set-TrayBusy $true
-    if ($action -eq 'Check') { Set-TrayStatus 'Проверка соединения…' 'idle' 'Проверяю внешний и внутренний прокси.' } else { Set-TrayStatus 'Восстановление…' 'idle' 'Проверяю маршрут и параметры AI Unlocker.' }
+    if ($action -eq 'Check') { Set-TrayStatus (Tr 'Проверка соединения…' 'Checking connection…') 'idle' (Tr 'Проверяю внешний и внутренний прокси.' 'Checking the upstream and local proxy.') } else { Set-TrayStatus (Tr 'Восстановление…' 'Restoring…') 'idle' (Tr 'Проверяю маршрут и параметры AI Unlocker.' 'Checking the route and AI Unlocker settings.') }
     $script:tray.Icon = $script:iconIdle
     $script:workerResult = Join-Path $env:TEMP ('AGUnlocker-recovery-' + [Guid]::NewGuid().ToString('N') + '.json')
     try {
@@ -1841,12 +1864,12 @@ function Start-TrayAction([string]$action) {
         $startInfo.UseShellExecute = $false
         $startInfo.CreateNoWindow = $true
         $script:worker = [Diagnostics.Process]::Start($startInfo)
-        if ($null -eq $script:worker) { throw 'Не удалось запустить операцию.' }
+        if ($null -eq $script:worker) { throw (Tr 'Не удалось запустить операцию.' 'Could not start the operation.') }
         $script:timer.Start()
     } catch {
         $script:worker = $null
         Set-TrayBusy $false
-        Show-TrayResult ('Не удалось запустить операцию: ' + $_.Exception.Message) $false
+        Show-TrayResult ((Tr 'Не удалось запустить операцию: ' 'Could not start the operation: ') + $_.Exception.Message) $false
     }
 }
 
@@ -1854,10 +1877,10 @@ function Save-ProxyFromMenu {
     try {
         $selected = Save-ProxySelection ([string]$script:proxyInput.Text)
         $script:proxyInput.Text = $selected
-        Set-TrayStatus 'Прокси сохранён' 'idle' ('Выбран ' + $selected + '; Нажми «Восстановить прокси» для применения.')
+        Set-TrayStatus (Tr 'Прокси сохранён' 'Proxy saved') 'idle' ((Tr 'Выбран ' 'Selected ') + $selected + (Tr '; Нажми «Восстановить прокси» для применения.' '; Select Restore proxy to apply it.'))
         $script:tray.Icon = $script:iconIdle
         $script:tray.BalloonTipTitle = $appName
-        $script:tray.BalloonTipText = 'Адрес сохранён. Нажми «Восстановить прокси», чтобы применить его к AI Unlocker.'
+        $script:tray.BalloonTipText = (Tr 'Адрес сохранён. Нажми «Восстановить прокси», чтобы применить его к AI Unlocker.' 'Address saved. Select Restore proxy to apply it to AI Unlocker.')
         $script:tray.BalloonTipIcon = [Windows.Forms.ToolTipIcon]::Info
         if (-not $script:menu.Visible) { $script:tray.ShowBalloonTip(4000) }
     } catch { Show-TrayResult $_.Exception.Message $false }
@@ -1898,7 +1921,7 @@ function Show-HelpWindow {
     $blue = [Drawing.Color]::FromArgb(104,163,255)
     $pane = [Drawing.Color]::FromArgb(24,34,49)
     $form = New-Object Windows.Forms.Form
-    $form.Text = 'Gemini Proxy Fix | Инструкция'
+    $form.Text = (Tr 'Gemini Proxy Fix | Инструкция' 'Gemini Proxy Fix | Guide')
     $form.Icon = $script:iconIdle
     $form.ClientSize = [Drawing.Size]::new(620,590)
     $form.StartPosition = [Windows.Forms.FormStartPosition]::CenterScreen
@@ -1917,7 +1940,7 @@ function Show-HelpWindow {
     $pic.Image = $script:iconIdle.ToBitmap()
     $form.Controls.Add($pic)
     [void](New-HelpLabel $form 'Gemini Proxy Fix' 84 19 510 31 18 $true $ink)
-    [void](New-HelpLabel $form ('ИНСТРУКЦИЯ  ·  ВЕРСИЯ ' + $appVersion) 84 53 510 23 10 $false $muted)
+    [void](New-HelpLabel $form ((Tr 'ИНСТРУКЦИЯ  ·  ВЕРСИЯ ' 'GUIDE  ·  VERSION ') + $appVersion) 84 53 510 23 10 $false $muted)
     $karingButton = New-HelpButton $form 'Karing' 24 88 278 38
     $hossButton = New-HelpButton $form 'Hoss' 310 88 286 38
     $stepTitles = @()
@@ -1939,36 +1962,40 @@ function Show-HelpWindow {
     $common.Size = [Drawing.Size]::new(572,78)
     $common.BackColor = $pane
     $form.Controls.Add($common)
-    [void](New-HelpLabel $common 'Проверка и восстановление' 16 8 538 23 11 $true $ink)
-    [void](New-HelpLabel $common 'Запусти AI Unlocker → проверь соединение → при необходимости восстанови прокси вручную. HTTP 401 означает доступность API, но не вход в аккаунт.' 16 32 538 42 10 $false $muted)
-    [void](New-HelpLabel $form '●  Ожидание' 26 504 176 25 10 $true $blue)
-    [void](New-HelpLabel $form '●  Успех' 211 504 168 25 10 $true ([Drawing.Color]::FromArgb(73,228,164)))
-    [void](New-HelpLabel $form '●  Нужна проверка' 392 504 205 25 10 $true ([Drawing.Color]::FromArgb(255,195,81)))
-    [void](New-HelpLabel $form 'Автозапуск при входе в Windows. Автоматического восстановления нет.' 24 548 444 27 9 $false $muted)
-    $close = New-HelpButton $form 'Закрыть' 480 542 116 34
+    [void](New-HelpLabel $common (Tr 'Проверка и восстановление' 'Check and restore') 16 8 538 23 11 $true $ink)
+    [void](New-HelpLabel $common (Tr 'Запусти AI Unlocker → проверь соединение → при необходимости восстанови прокси вручную. HTTP 401 означает доступность API, но не вход в аккаунт.' 'Start AI Unlocker → check the connection → restore the proxy manually if needed. HTTP 401 confirms API reachability, not account sign-in.') 16 32 538 42 10 $false $muted)
+    [void](New-HelpLabel $form (Tr '●  Ожидание' '●  Ready') 26 504 176 25 10 $true $blue)
+    [void](New-HelpLabel $form (Tr '●  Успех' '●  Success') 211 504 168 25 10 $true ([Drawing.Color]::FromArgb(73,228,164)))
+    [void](New-HelpLabel $form (Tr '●  Нужна проверка' '●  Attention required') 392 504 205 25 10 $true ([Drawing.Color]::FromArgb(255,195,81)))
+    [void](New-HelpLabel $form (Tr 'Автозапуск при входе в Windows. Автоматического восстановления нет.' 'Starts when you sign in to Windows. No automatic repair.') 24 548 444 27 9 $false $muted)
+    $close = New-HelpButton $form (Tr 'Закрыть' 'Close') 480 542 116 34
     $close.DialogResult = [Windows.Forms.DialogResult]::OK
     $form.AcceptButton = $close
     $form.CancelButton = $close
+    $karingTitles = @((Tr 'Подключись в Karing' 'Connect Karing'), (Tr 'Найди HTTP-порт' 'Find the HTTP port'), (Tr 'Сохрани адрес в меню Fix' 'Save the address in the Fix menu'))
+    $karingBodies = @((Tr 'Запусти клиент и включи VPN. Убедись, что локальный HTTP или mixed-прокси активен.' 'Open Karing, connect to the VPN, and make sure its local HTTP or mixed proxy is enabled.'), (Tr 'В твоей конфигурации Karing это 3067. Если порт изменён, используй фактическое значение из настроек.' 'This utility defaults to port 3067. Use the actual HTTP or mixed proxy port from the Karing settings.'), (Tr 'Впиши 127.0.0.1:3067 (или свой порт) в поле HTTP-прокси и нажми «Сохранить прокси».' 'Enter 127.0.0.1:3067 (or your port) in the HTTP proxy field and select Save proxy.'))
+    $hossTitles = @((Tr 'Подключись в Hoss' 'Connect Hoss'), (Tr 'Уточни фактический порт' 'Find the actual port'), (Tr 'Сохрани адрес в меню Fix' 'Save the address in the Fix menu'))
+    $hossBodies = @((Tr 'Запусти Hoss и включи VPN. Найди настройки локального HTTP/mixed-прокси.' 'Open Hoss, connect to the VPN, and locate its local HTTP or mixed proxy settings.'), (Tr 'Номер порта зависит от Hoss. SOCKS-only или TUN без локального HTTP-прокси не подойдёт.' 'The port depends on the Hoss configuration. SOCKS-only or TUN mode without a local HTTP proxy is not supported.'), (Tr 'Впиши 127.0.0.1:порт Hoss в поле HTTP-прокси и нажми «Сохранить прокси».' 'Enter 127.0.0.1:<Hoss port> in the HTTP proxy field and select Save proxy.'))
     $setClient = {
         param([string]$client)
         $active = [Drawing.Color]::FromArgb(48,112,210)
         $inactive = [Drawing.Color]::FromArgb(32,44,63)
         if ($client -eq 'Karing') {
             $karingButton.BackColor = $active; $hossButton.BackColor = $inactive
-            $stepTitles[0].Text = 'Подключись в Karing'
-            $stepBodies[0].Text = 'Запусти клиент и включи VPN. Убедись, что локальный HTTP или mixed-прокси активен.'
-            $stepTitles[1].Text = 'Найди HTTP-порт'
-            $stepBodies[1].Text = 'В твоей конфигурации Karing это 3067. Если порт изменён, используй фактическое значение из настроек.'
-            $stepTitles[2].Text = 'Сохрани адрес в меню Fix'
-            $stepBodies[2].Text = 'Впиши 127.0.0.1:3067 (или свой порт) в поле HTTP-прокси и нажми «Сохранить прокси».'
+            $stepTitles[0].Text = $karingTitles[0]
+            $stepBodies[0].Text = $karingBodies[0]
+            $stepTitles[1].Text = $karingTitles[1]
+            $stepBodies[1].Text = $karingBodies[1]
+            $stepTitles[2].Text = $karingTitles[2]
+            $stepBodies[2].Text = $karingBodies[2]
         } else {
             $hossButton.BackColor = $active; $karingButton.BackColor = $inactive
-            $stepTitles[0].Text = 'Подключись в Hoss'
-            $stepBodies[0].Text = 'Запусти Hoss и включи VPN. Найди настройки локального HTTP/mixed-прокси.'
-            $stepTitles[1].Text = 'Уточни фактический порт'
-            $stepBodies[1].Text = 'Номер порта зависит от Hoss. SOCKS-only или TUN без локального HTTP-прокси не подойдёт.'
-            $stepTitles[2].Text = 'Сохрани адрес в меню Fix'
-            $stepBodies[2].Text = 'Впиши 127.0.0.1:порт Hoss в поле HTTP-прокси и нажми «Сохранить прокси».'
+            $stepTitles[0].Text = $hossTitles[0]
+            $stepBodies[0].Text = $hossBodies[0]
+            $stepTitles[1].Text = $hossTitles[1]
+            $stepBodies[1].Text = $hossBodies[1]
+            $stepTitles[2].Text = $hossTitles[2]
+            $stepBodies[2].Text = $hossBodies[2]
         }
     }.GetNewClosure()
     $karingButton.Add_Click({ & $setClient 'Karing' }.GetNewClosure())
@@ -2029,7 +2056,7 @@ function Open-RecoveryLog {
             } catch {}
             if ($oldVersion) { $options = '-multiInst -nosession' }
             Start-Process -FilePath $editor -ArgumentList ($options + ' "' + $path + '"') -ErrorAction Stop
-            if ($oldVersion) { Show-Message 'Эта версия Notepad++ старше 8.4.1. Включи мониторинг через Вид → Monitoring (tail -f).' }
+            if ($oldVersion) { Show-Message (Tr 'Эта версия Notepad++ старше 8.4.1. Включи мониторинг через Вид → Monitoring (tail -f).' 'This Notepad++ version is older than 8.4.1. Enable View → Monitoring (tail -f) manually.') }
             return
         } catch {
             # If launch is blocked or fails, continue to Windows Notepad.
@@ -2042,7 +2069,7 @@ function Open-RecoveryLog {
 function Normalize-GitHubRepository([string]$value) {
     $value = $value.Trim().TrimEnd('/') -replace '^https://github\.com/', '' -replace '\.git$', ''
     if ($value -notmatch '^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}$' -or ($value.Split('/')[1] -in @('.','..'))) {
-        throw 'Укажи GitHub-репозиторий в формате owner/repo.'
+        throw (Tr 'Укажи GitHub-репозиторий в формате owner/repo.' 'Enter a GitHub repository in owner/repo format.')
     }
     return $value
 }
@@ -2057,8 +2084,8 @@ function Configure-GitHubRepository {
     $current = ''
     try { $current = Read-GitHubRepository } catch {}
     $value = [Microsoft.VisualBasic.Interaction]::InputBox(
-        'Укажи ссылку на публичный GitHub-репозиторий или owner/repo. Чтобы отключить проверку, введи OFF.',
-        'Gemini Proxy Fix | Источник обновлений', $current)
+        (Tr 'Укажи ссылку на публичный GitHub-репозиторий или owner/repo. Чтобы отключить проверку, введи OFF.' 'Enter a public GitHub repository URL or owner/repo. Enter OFF to disable update checks.'),
+        (Tr 'Gemini Proxy Fix | Источник обновлений' 'Gemini Proxy Fix | Update source'), $current)
     if (-not $value) { return }
     $repo = if ($value.Trim() -ieq 'OFF') { '' } else { Normalize-GitHubRepository $value }
     $temp = $githubConfigPath + '.tmp'
@@ -2066,19 +2093,19 @@ function Configure-GitHubRepository {
     if (Test-Path -LiteralPath $githubConfigPath) {
         [IO.File]::Replace($temp,$githubConfigPath,($githubConfigPath+'.previous'))
     } else { [IO.File]::Move($temp,$githubConfigPath) }
-    if ($repo) { Set-TrayStatus 'Источник обновлений сохранён' 'idle' $repo }
-    else { Set-TrayStatus 'Проверка обновлений отключена' 'idle' }
+    if ($repo) { Set-TrayStatus (Tr 'Источник обновлений сохранён' 'Update source saved') 'idle' $repo }
+    else { Set-TrayStatus (Tr 'Проверка обновлений отключена' 'Update checks disabled') 'idle' }
 }
 function Start-GitHubUpdateCheck([bool]$manual) {
     if ($null -ne $script:updateWorker) { return }
     try {
         $repo = Read-GitHubRepository
         if (-not $repo) {
-            if ($manual) { Set-TrayStatus 'Укажи источник обновлений' 'idle' 'Публичный GitHub-репозиторий в меню «Источник обновлений».' }
+            if ($manual) { Set-TrayStatus (Tr 'Укажи источник обновлений' 'Set the update source') 'idle' (Tr 'Публичный GitHub-репозиторий в меню «Источник обновлений».' 'Choose a public GitHub repository in the Update source menu.') }
             return
         }
         $updater = Join-Path $root 'github-update.ps1'
-        if (-not (Test-Path -LiteralPath $updater -PathType Leaf)) { throw 'Не найден модуль обновления.' }
+        if (-not (Test-Path -LiteralPath $updater -PathType Leaf)) { throw (Tr 'Не найден модуль обновления.' 'Update module not found.') }
         $script:updateManual = $manual
         $script:updateResultFile = Join-Path $env:TEMP ('GeminiProxyFix-update-' + [Guid]::NewGuid().ToString('N') + '.json')
         $start = [Diagnostics.ProcessStartInfo]::new()
@@ -2086,7 +2113,7 @@ function Start-GitHubUpdateCheck([bool]$manual) {
         $start.Arguments = '-NoProfile -STA -File "' + $updater + '" -Mode Check -Repository "' + $repo + '" -CurrentVersion "' + $appVersion + '" -ResultFile "' + $script:updateResultFile + '"'
         $start.WorkingDirectory = $root; $start.UseShellExecute = $false; $start.CreateNoWindow = $true
         $script:updateWorker = [Diagnostics.Process]::Start($start)
-        if ($null -eq $script:updateWorker) { throw 'Не удалось запустить проверку обновлений.' }
+        if ($null -eq $script:updateWorker) { throw (Tr 'Не удалось запустить проверку обновлений.' 'Could not start the update check.') }
         $script:checkUpdatesItem.Enabled = $false
         $script:updateSourceItem.Enabled = $false
         $script:exitItem.Enabled = $false
@@ -2097,18 +2124,51 @@ function Start-GitHubUpdateCheck([bool]$manual) {
     }
 }
 function Start-ApplyDownloadedUpdate([string]$id) {
-    if ($id -notmatch '^[a-f0-9]{32}$') { throw 'Неизвестная сессия обновления.' }
+    if ($id -notmatch '^[a-f0-9]{32}$') { throw (Tr 'Неизвестная сессия обновления.' 'Unknown update session.') }
     $updater = Join-Path $root 'github-update.ps1'
     $start = [Diagnostics.ProcessStartInfo]::new()
     $start.FileName = $windowsPS
     $start.Arguments = '-NoProfile -STA -File "' + $updater + '" -Mode Apply -StageId ' + $id + ' -ParentPid ' + $PID
     $start.WorkingDirectory = $root; $start.UseShellExecute = $false; $start.CreateNoWindow = $true
     $child = [Diagnostics.Process]::Start($start)
-    if ($null -eq $child) { throw 'Не удалось запустить установщик обновления.' }
+    if ($null -eq $child) { throw (Tr 'Не удалось запустить установщик обновления.' 'Could not start the update installer.') }
     $child.Dispose()
     # The helper waits for this tray and its scheduled task to exit before replacing files.
     $script:menu.Close()
     [Windows.Forms.Application]::Exit()
+}
+
+
+function Refresh-TrayLanguage {
+    $script:checkItem.Text = Tr 'Проверить соединение' 'Check connection'
+    $script:recoverItem.Text = Tr 'Восстановить прокси' 'Restore proxy'
+    $script:proxyLabel.Text = Tr 'Локальный HTTP-прокси' 'Local HTTP proxy'
+    $script:proxyInput.ToolTipText = Tr 'Например 127.0.0.1:3067. Укажи HTTP/mixed-порт своего VPN-клиента.' 'For example, 127.0.0.1:3067. Use the HTTP/mixed port from your VPN client.'
+    $script:saveProxyItem.Text = Tr 'Сохранить прокси' 'Save proxy'
+    $script:logItem.Text = Tr 'Открыть журнал' 'Open log'
+    $script:infoItem.Text = Tr 'ⓘ О программе / инструкция' 'ⓘ About / guide'
+    $script:checkUpdatesItem.Text = Tr 'Проверить обновления' 'Check for updates'
+    $script:updateSourceItem.Text = Tr 'Источник обновлений…' 'Update source…'
+    $script:disableItem.Text = Tr 'Отключить автозапуск' 'Disable startup'
+    $script:exitItem.Text = Tr 'Выход' 'Exit'
+    $script:languageItem.Text = Tr 'Язык / Language' 'Language / Язык'
+    $script:langAutoItem.Text = Tr 'Авто (Windows)' 'Auto (Windows)'
+    $script:langAutoItem.Checked = $script:languageChoice -eq 'auto'
+    $script:langEnItem.Checked = $script:languageChoice -eq 'en'
+    $script:langRuItem.Checked = $script:languageChoice -eq 'ru'
+    $script:tray.Text = Tr 'Gemini Proxy Fix | HTTP-прокси + AI Unlocker' 'Gemini Proxy Fix | HTTP proxy + AI Unlocker'
+    Read-ProxySelection
+    if ($script:configError) { Set-TrayStatus (Tr 'Укажи HTTP-прокси' 'Set the HTTP proxy') 'warning' $script:configError; $script:tray.Icon = $script:iconWarning }
+    else { Set-TrayStatus (Tr 'Ожидание команды' 'Ready') 'idle'; $script:tray.Icon = $script:iconIdle }
+}
+function Set-LanguageChoice([ValidateSet('auto','en','ru')][string]$choice) {
+    $temp = $languagePath + '.tmp'
+    [IO.File]::WriteAllText($temp, (@{language=$choice} | ConvertTo-Json -Compress), $utf8)
+    if (Test-Path -LiteralPath $languagePath) {
+        [IO.File]::Replace($temp,$languagePath,($languagePath+'.previous'))
+    } else { [IO.File]::Move($temp,$languagePath) }
+    Read-UiLanguage
+    Refresh-TrayLanguage
 }
 
 function Show-Tray {
@@ -2133,34 +2193,48 @@ function Show-Tray {
     Initialize-MenuStyle
     [void](Add-TrayLabel 'Gemini Proxy Fix' 12 $true 'title')
     [void](Add-TrayLabel ('Karing → AI Unlocker / Hoss    ·    v' + $appVersion) 9 $false 'secondary')
-    $script:status = Add-TrayLabel '●  Ожидание команды' 10 $true 'status'
+    $script:status = Add-TrayLabel (Tr '●  Ожидание команды' '●  Ready') 10 $true 'status'
     $script:statusDetail = Add-TrayLabel '' 9 $false 'secondary'
-    if ($script:configError) { Set-TrayStatus 'Укажи HTTP-прокси' 'warning' $script:configError; $script:tray.Icon = $script:iconWarning }
-    else { Set-TrayStatus 'Ожидание команды' 'idle' }
+    if ($script:configError) { Set-TrayStatus (Tr 'Укажи HTTP-прокси' 'Set the HTTP proxy') 'warning' $script:configError; $script:tray.Icon = $script:iconWarning }
+    else { Set-TrayStatus (Tr 'Ожидание команды' 'Ready') 'idle' }
     [void]$script:menu.Items.Add((New-Object Windows.Forms.ToolStripSeparator))
-    $script:checkItem = Add-TrayAction 'Проверить соединение'
-    $script:recoverItem = Add-TrayAction 'Восстановить прокси'
+    $script:checkItem = Add-TrayAction (Tr 'Проверить соединение' 'Check connection')
+    $script:recoverItem = Add-TrayAction (Tr 'Восстановить прокси' 'Restore proxy')
     [void]$script:menu.Items.Add((New-Object Windows.Forms.ToolStripSeparator))
-    [void](Add-TrayLabel 'Локальный HTTP-прокси' 9 $true 'secondary')
+    $script:proxyLabel = Add-TrayLabel (Tr 'Локальный HTTP-прокси' 'Local HTTP proxy') 9 $true 'secondary'
     $script:proxyInput = New-Object Windows.Forms.ToolStripTextBox
     $script:proxyInput.Text = $upstream
     $script:proxyInput.AutoSize = $false
     $script:proxyInput.Width = 260
-    $script:proxyInput.ToolTipText = 'Например 127.0.0.1:3067. Укажи HTTP/mixed-порт своего VPN-клиента.'
+    $script:proxyInput.ToolTipText = (Tr 'Например 127.0.0.1:3067. Укажи HTTP/mixed-порт своего VPN-клиента.' 'For example, 127.0.0.1:3067. Use the HTTP/mixed port from your VPN client.')
     if ($script:darkMenu) {
         $script:proxyInput.BackColor = [Drawing.Color]::FromArgb(34,45,63)
         $script:proxyInput.ForeColor = [Drawing.Color]::FromArgb(235,240,248)
     }
     [void]$script:menu.Items.Add($script:proxyInput)
-    $script:saveProxyItem = Add-TrayAction 'Сохранить прокси'
+    $script:saveProxyItem = Add-TrayAction (Tr 'Сохранить прокси' 'Save proxy')
     [void]$script:menu.Items.Add((New-Object Windows.Forms.ToolStripSeparator))
-    $logItem = Add-TrayAction 'Открыть журнал'
-    $infoItem = Add-TrayAction 'ⓘ О программе / инструкция'
-    $script:checkUpdatesItem = Add-TrayAction 'Проверить обновления'
-    $script:updateSourceItem = Add-TrayAction 'Источник обновлений…'
+    $script:logItem = Add-TrayAction (Tr 'Открыть журнал' 'Open log')
+    $script:infoItem = Add-TrayAction (Tr 'ⓘ О программе / инструкция' 'ⓘ About / guide')
+    $script:checkUpdatesItem = Add-TrayAction (Tr 'Проверить обновления' 'Check for updates')
+    $script:updateSourceItem = Add-TrayAction (Tr 'Источник обновлений…' 'Update source…')
+    $script:languageItem = Add-TrayAction (Tr 'Язык / Language' 'Language / Язык')
+    $script:langAutoItem = $script:languageItem.DropDownItems.Add('Auto (Windows)')
+    $script:langEnItem = $script:languageItem.DropDownItems.Add('English')
+    $script:langRuItem = $script:languageItem.DropDownItems.Add('Русский')
+    $script:languageItem.DropDown.Renderer = $script:menu.Renderer
+    if ($script:darkMenu) {
+        $script:languageItem.DropDown.BackColor = $script:menu.BackColor
+        foreach ($item in $script:languageItem.DropDownItems) { $item.ForeColor = $script:menu.ForeColor }
+    }
+    $script:langAutoItem.Add_Click({ try { Set-LanguageChoice 'auto' } catch { Show-TrayResult $_.Exception.Message $false } })
+    $script:langEnItem.Add_Click({ try { Set-LanguageChoice 'en' } catch { Show-TrayResult $_.Exception.Message $false } })
+    $script:langRuItem.Add_Click({ try { Set-LanguageChoice 'ru' } catch { Show-TrayResult $_.Exception.Message $false } })
+
     [void]$script:menu.Items.Add((New-Object Windows.Forms.ToolStripSeparator))
-    $script:disableItem = Add-TrayAction 'Отключить автозапуск'
-    $script:exitItem = Add-TrayAction 'Выход'
+    $script:disableItem = Add-TrayAction (Tr 'Отключить автозапуск' 'Disable startup')
+    $script:exitItem = Add-TrayAction (Tr 'Выход' 'Exit')
+    Refresh-TrayLanguage
     # Menu actions deliberately stay open; clicks outside/Escape and explicit Close() still close it.
     $script:menu.Add_Closing({
         param($sender,$eventArgs)
@@ -2188,9 +2262,9 @@ function Show-Tray {
                 $res = Get-Content -LiteralPath $script:workerResult -Raw -Encoding UTF8 | ConvertFrom-Json
                 Show-TrayResult ([string]$res.message) ([bool]$res.ok -and $exitCode -eq 0)
             } else {
-                Show-TrayResult "Операция завершилась без результата (код $exitCode). Проверь журнал." $false
+                Show-TrayResult (Tr "Операция завершилась без результата (код $exitCode). Проверь журнал." "Operation ended without a result (code $exitCode). Check the log.") $false
             }
-        } catch { Show-TrayResult ('Ошибка чтения результата: ' + $_.Exception.Message) $false }
+        } catch { Show-TrayResult ((Tr 'Ошибка чтения результата: ' 'Could not read the result: ') + $_.Exception.Message) $false }
         finally {
             Remove-Item -LiteralPath $script:workerResult -ErrorAction SilentlyContinue
             $script:worker.Dispose()
@@ -2234,23 +2308,23 @@ function Show-Tray {
             catch { Show-TrayResult $_.Exception.Message $false }
         } elseif ($script:updateManual) {
             if ($res) { Set-TrayStatus ([string]$res.message) $(if ($res.ok) { 'idle' } else { 'warning' }) }
-            else { Set-TrayStatus 'Проверка обновлений не завершилась' 'warning' }
+            else { Set-TrayStatus (Tr 'Проверка обновлений не завершилась' 'Update check did not finish') 'warning' }
         }
     })
     $script:checkUpdatesItem.Add_Click({ Start-GitHubUpdateCheck $true })
     $script:updateSourceItem.Add_Click({ $script:menu.Close(); try { Configure-GitHubRepository } catch { Show-Message $_.Exception.Message $true } })
     $script:checkItem.Add_Click({ Start-TrayAction 'Check' })
     $script:recoverItem.Add_Click({ Start-TrayAction 'Recover' })
-    $logItem.Add_Click({
+    $script:logItem.Add_Click({
         $script:menu.Close()
-        try { Open-RecoveryLog } catch { Show-Message ('Не удалось открыть журнал: ' + $_.Exception.Message) $true }
+        try { Open-RecoveryLog } catch { Show-Message ((Tr 'Не удалось открыть журнал: ' 'Could not open the log: ') + $_.Exception.Message) $true }
     })
-    $infoItem.Add_Click({ $script:menu.Close(); Show-HelpWindow })
+    $script:infoItem.Add_Click({ $script:menu.Close(); Show-HelpWindow })
     $script:disableItem.Add_Click({
         $script:menu.Close()
         try {
             Remove-TrayAutorun
-            Show-Message 'Автозапуск отключён. Если иконка осталась, её можно закрыть через «Выход».'
+            Show-Message (Tr 'Автозапуск отключён. Если иконка осталась, её можно закрыть через «Выход».' 'Startup disabled. If the tray icon is still visible, select Exit.')
         } catch { Show-Message $_.Exception.Message $true }
     })
     $script:exitItem.Add_Click({ $script:menu.Close(); [Windows.Forms.Application]::Exit() })
@@ -2277,8 +2351,8 @@ try {
     switch ($Mode) {
         'Install' {
             $legacyDisabled = @(Install-Tray)
-            $summary = 'Задача автозапуска зарегистрирована. Gemini Proxy Fix запускается при входе в Windows; восстановление только по команде.'
-            if ($legacyDisabled.Count) { $summary += ([Environment]::NewLine + 'Старые периодические задачи отключены: ' + ($legacyDisabled -join ', ')) }
+            $summary = (Tr 'Задача автозапуска зарегистрирована. Gemini Proxy Fix запускается при входе в Windows; восстановление только по команде.' 'Startup task registered. Gemini Proxy Fix starts when you sign in to Windows; repair is manual.')
+            if ($legacyDisabled.Count) { $summary += ([Environment]::NewLine + (Tr 'Старые периодические задачи отключены: ' 'Previous recurring tasks disabled: ') + ($legacyDisabled -join ', ')) }
             Show-Message $summary
         }
         'Tray' { Read-ProxySelection; Show-Tray }
@@ -2286,7 +2360,7 @@ try {
         'Recover' { Read-ProxySelection; Invoke-Worker 'Recover' }
         'Uninstall' {
             Remove-TrayAutorun
-            Show-Message 'Автозапуск удалён. Если иконка уже запущена, выбери «Выход» в её меню.'
+            Show-Message (Tr 'Автозапуск удалён. Если иконка уже запущена, выбери «Выход» в её меню.' 'Startup removed. If the tray app is running, select Exit in its menu.')
         }
     }
 } catch {

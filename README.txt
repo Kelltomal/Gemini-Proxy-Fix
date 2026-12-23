@@ -1,59 +1,35 @@
-﻿Gemini Proxy Fix 1.8 — Windows 11 / Windows PowerShell 5.1
+﻿Gemini Proxy Fix — Windows 11 / Windows PowerShell 5.1
 
-Версия 1.8: проверка GitHub Releases один раз при запуске. Обновление
-предлагается пользователю, скачивается только после согласия, проверяется
-SHA-256 из метаданных GitHub и устанавливается после выхода из трея.
-Источник обновлений можно указать в меню.
+INSTALL
+1. Install and start AI Unlocker.
+2. Connect Karing, Hoss, or another client with a local HTTP/mixed proxy.
+3. Extract the archive and run Install.cmd. To update an existing copy, exit
+   the tray app before running the installer.
+4. Open the tray menu by left-click or right-click. Save the actual HTTP
+   proxy address and port, then select Check connection or Restore proxy.
+5. The built-in About / guide window includes Karing and Hoss instructions.
 
-Версия 1.7: журнал открывается в Notepad++ (8.4.1+), с опцией
-Monitoring (tail -f) для обновления в реальном времени. Если программа
-не найдена или запуск невозможен, открывается стандартный Блокнот.
+LANGUAGE
+Auto (Windows) detects the OS display language (Russian or English fallback).
+Select Language / Язык → Auto, English or Русский to change it at any time.
 
-Версия 1.6: исправлено чтение UTF-8 результатов, меню остаётся открытым
-при проверке/восстановлении, вывод результата прямо в меню, собственное
-графическое окно инструкции с вкладками Karing и Hoss.
+UPDATES
+Releases are checked at launch. Updates are offered, never forced; archives
+are verified against GitHub's SHA-256 digest before installation. Proxy and
+language settings remain unchanged. No token is required for public releases.
+The startup task and GUI launcher are created in %LOCALAPPDATA%\AGUnlocker.
+It is safe to remove the extracted installer folder after installation.
 
-Версия 1.5: GUI-лаунчер без консоли; настройка локального HTTP/mixed-прокси
-в меню, раздельные инструкции для Karing и Hoss. Лаунчер собирается
-штатным Windows PowerShell 5.1 при установке (WindowsApplication).
+LOG
+Open log uses Notepad++ 8.4.1+ with Monitoring (tail -f) where available;
+otherwise it opens Windows Notepad. Older Notepad++ versions require manual
+activation of View → Monitoring (tail -f).
 
-Версия 1.4: крупные цветные индикаторы, контрастные значки состояния,
-тёмное меню с названием и статусом, открытие ЛКМ или ПКМ.
+The app performs no periodic network repair; repairs are manual.
+HTTP 401 confirms API reachability without confirming account sign-in.
+The utility does not replace a VPN and supports local HTTP/mixed proxies only.
+20 static structure checks passed. Runtime tests of the new language controls
+and the update cycle on Windows are still required.
 
-Версия 1.3: новое название и SVG-иконка с синим, зелёным и жёлтым
-состояниями, пункт ⓘ О программе. ICO встроены в PowerShell-скрипт.
-Для обновления сначала выйди из старой версии через ПКМ → Выход.
-
-Исправление 1.2: поиск старой задачи не разбирает чужие строки запуска
-как файловые пути и игнорирует неприменимые задачи.
-
-Исправление 1.1: задача может хранить краткое имя пользователя вместо SID.
-Проверка владельца теперь сопоставляет SID текущей учётной записи,
-без привязки к конкретному имени пользователя. Повторно запусти Install.cmd.
-
-1. Установи и запусти AI Unlocker. Запусти Karing (обычно 127.0.0.1:3067) или Hoss с локальным HTTP/mixed-прокси. В меню сохрани фактический адрес. SOCKS-only или TUN без HTTP-прокси не поддерживаются.
-2. Распакуй ZIP и запусти Install.cmd. Оба файла должны лежать рядом.
-3. Ищи Gemini Proxy Fix в области уведомлений (может быть под стрелкой ^).
-4. ЛКМ или ПКМ: проверить соединение (HTTP 401 без авторизации — признак доступности
-   API через прокси, не успешного входа), восстановить прокси, открыть журнал,
-   отключить автозапуск, выйти, ⓘ О программе.
-
-Скрипт копируется в %LOCALAPPDATA%\AGUnlocker\proxy-recovery-tray.ps1 и
-создаёт GUI-лаунчер gemini-proxy-fix-launcher.exe и задачу AG Unlocker Proxy Recovery Tray при входе текущего пользователя. Лаунчер запускает PowerShell с CreateNoWindow; его процесс завершается при выходе из трея.
-Нет периодической проверки прокси и нет автоматического восстановления.
-При установке старые повторяющиеся задачи отключаются только при точном
-совпадении вызова исходного proxy-recovery.ps1 и текущего владельца. Другие
-задачи, в том числе AG Unlocker DNS, не отключаются.
-Восстановление запускает исходную последовательность с резервной копией
-settings.json; перезапускает AG Unlocker DNS только после проверки Karing и
-подтверждения недоступности внутреннего прокси.
-Не меняет системную политику исполнения PowerShell. Если политика запрещает
-запуск скачанного скрипта, проверь содержимое и разреши его только в рамках
-правил своего ПК. При ошибке прав планировщика обрати внимание на текст ошибки.
-Для ручного удаления автозапуска используй ПКМ → Отключить автозапуск.
-Выход закрывает приложение до следующего логина, не удаляя задачу.
-
-Проверено: девятнадцать статических проверок структуры; архив и кодировка.
-Предыдущая версия 1.2/1.3 запускалась в Windows по скриншотам пользователя.
-Невыполнено для 1.8: сборка/запуск GUI-лаунчера и проверка меню в Windows PowerShell/WinForms,
-проверка связи с Karing, Hoss и AG Unlocker на реальном Windows-ПК.
+РУССКИЙ: распакуй архив, запусти Install.cmd. Настрой язык через Language /
+Язык, адрес HTTP-прокси — в меню трея. Инструкция для Karing и Hoss внутри.

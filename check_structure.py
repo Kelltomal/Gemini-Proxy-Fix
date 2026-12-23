@@ -117,4 +117,16 @@ class TrayContract(unittest.TestCase):
         self.assertIn('WaitForExit',updater)
         self.assertIn('version.json',updater)
         self.assertTrue(Path('.github/workflows/release.yml').is_file())
+    def test_ui_language_detected_and_can_be_changed(self):
+        for file in ('proxy-recovery-tray.ps1','github-update.ps1'):
+            code=Path(file).read_text(encoding='utf-8-sig')
+            self.assertIn('CurrentUICulture',code)
+            self.assertIn('gemini-ui-language.json',code)
+            self.assertIn('function Tr(',code)
+        self.assertIn('Refresh-TrayLanguage',self.s)
+        self.assertIn("Set-LanguageChoice 'auto'",self.s)
+        self.assertIn("Set-LanguageChoice 'en'",self.s)
+        self.assertIn("Set-LanguageChoice 'ru'",self.s)
+        self.assertIn('Check connection',self.s)
+        self.assertIn('Restore proxy',self.s)
 if __name__ == '__main__': unittest.main()
