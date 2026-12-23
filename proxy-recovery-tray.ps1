@@ -8,7 +8,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $appName = 'Gemini Proxy Fix'
-$appVersion = '1.8.1'
+$appVersion = '1.8.2'
 $githubConfigPath = Join-Path (Join-Path $env:LOCALAPPDATA 'AGUnlocker') 'proxy-recovery-tray.github.json'
 $appTooltip = 'Gemini Proxy Fix | HTTP proxy + AI Unlocker'
 if ($env:OS -ne 'Windows_NT') { throw 'Windows is required.' }
@@ -1923,7 +1923,7 @@ function Show-HelpWindow {
     $form = New-Object Windows.Forms.Form
     $form.Text = (Tr 'Gemini Proxy Fix | Инструкция' 'Gemini Proxy Fix | Guide')
     $form.Icon = $script:iconIdle
-    $form.ClientSize = [Drawing.Size]::new(620,590)
+    $form.ClientSize = [Drawing.Size]::new(620,628)
     $form.StartPosition = [Windows.Forms.FormStartPosition]::CenterScreen
     $form.FormBorderStyle = [Windows.Forms.FormBorderStyle]::FixedDialog
     $form.AutoScaleMode = [Windows.Forms.AutoScaleMode]::Dpi
@@ -1968,7 +1968,9 @@ function Show-HelpWindow {
     [void](New-HelpLabel $form (Tr '●  Успех' '●  Success') 211 504 168 25 10 $true ([Drawing.Color]::FromArgb(73,228,164)))
     [void](New-HelpLabel $form (Tr '●  Нужна проверка' '●  Attention required') 392 504 205 25 10 $true ([Drawing.Color]::FromArgb(255,195,81)))
     [void](New-HelpLabel $form (Tr 'Автозапуск при входе в Windows. Автоматического восстановления нет.' 'Starts when you sign in to Windows. No automatic repair.') 24 548 444 27 9 $false $muted)
-    $close = New-HelpButton $form (Tr 'Закрыть' 'Close') 480 542 116 34
+    $upstreamLink = New-HelpButton $form (Tr 'AI Unlocker — GitHub' 'AI Unlocker — GitHub') 24 581 444 34
+    $upstreamLink.Add_Click({ Start-Process 'https://github.com/confeden/Antigravity' })
+    $close = New-HelpButton $form (Tr 'Закрыть' 'Close') 480 581 116 34
     $close.DialogResult = [Windows.Forms.DialogResult]::OK
     $form.AcceptButton = $close
     $form.CancelButton = $close

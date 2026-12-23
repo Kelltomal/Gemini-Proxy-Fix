@@ -8,7 +8,7 @@ A small Windows tray utility for checking and repairing the local HTTP proxy con
 ## Requirements
 
 - Windows 11 with Windows PowerShell 5.1.
-- AI Unlocker installed and running.
+- [AI Unlocker (official GitHub repository)](https://github.com/confeden/Antigravity) installed and running. Gemini Proxy Fix is an independent companion utility, not an official AI Unlocker release.
 - A VPN client with a working local HTTP or mixed proxy, such as Karing or Hoss.
 - An internet connection for GitHub release checks.
 
@@ -23,6 +23,25 @@ This utility is not a VPN, does not supply API credentials, and does not guarant
 5. Select **Check connection**, then **Restore proxy** if needed.
 
 Both left-click and right-click open the tray menu. The built-in guide provides separate instructions for Karing and Hoss. If Notepad++ is available, the log opens in live monitoring mode; otherwise, Windows Notepad is used.
+
+### PowerShell: script is not digitally signed
+
+The official release contains unsigned PowerShell scripts. Windows may block
+downloaded files under the `RemoteSigned` policy.
+
+- Download the release ZIP from this repository and verify the source and GitHub SHA-256 digest.
+- Extract it locally. Run `Install.cmd`. If it detects downloaded scripts under `RemoteSigned`, it lists the two application files and asks for explicit confirmation (`YES`) before unblocking them. You can cancel without changes.
+- Alternatively, after verifying the ZIP, right-click it → **Properties → Unblock → Apply**, then extract again. If already extracted, open PowerShell in that folder and run:
+
+```powershell
+Unblock-File -LiteralPath '.\proxy-recovery-tray.ps1', '.\github-update.ps1'
+```
+
+This changes only those files, not the execution policy. If the policy is
+`AllSigned` or `Restricted`, the installer stops; contact your administrator
+for an approved signed installation. Check your policy with
+`Get-ExecutionPolicy -List`. See [Microsoft's guidance](https://learn.microsoft.com/powershell/module/microsoft.powershell.utility/unblock-file?view=powershell-5.1).
+No global policy changes are made.
 
 ### Language
 
@@ -42,8 +61,8 @@ After making and testing the changes on Windows, commit your files and push a ne
 git add .
 git commit -m "Describe changes"
 git push origin main
-git tag v1.8.2
-git push origin v1.8.2
+git tag v1.8.3
+git push origin v1.8.3
 ```
 
 GitHub Actions runs the structure checks, builds the tagged release package, and publishes it as a GitHub Release. Use a new semantic version for each release. The next launch of an installed copy offers the update.
@@ -52,4 +71,6 @@ The digest protects download integrity, not a compromised repository account; ke
 
 ## Русский
 
-Скачайте архив из [Releases](https://github.com/Kelltomal/Gemini-Proxy-Fix/releases/latest), распакуйте и запустите `Install.cmd`. В трее откройте «Язык / Language» и выберите нужный язык. Для работы необходимы AI Unlocker и локальный HTTP/mixed-прокси VPN-клиента. Инструкция для Karing и Hoss доступна внутри приложения.
+Скачайте архив из [Releases](https://github.com/Kelltomal/Gemini-Proxy-Fix/releases/latest), распакуйте и запустите `Install.cmd`. В трее откройте «Язык / Language» и выберите нужный язык. Для работы необходимы [AI Unlocker (GitHub)](https://github.com/confeden/Antigravity) и локальный HTTP/mixed-прокси VPN-клиента. Инструкция для Karing и Hoss доступна внутри приложения.
+
+Если PowerShell сообщает об отсутствии цифровой подписи при политике `RemoteSigned`, проверьте архив и источник, затем подтвердите разблокировку двух файлов в `Install.cmd` (введите `YES`). Можно также разблокировать проверенный ZIP в его свойствах до распаковки. При `AllSigned` или `Restricted` установка остановится; обратитесь к администратору. Политика безопасности не изменяется.
