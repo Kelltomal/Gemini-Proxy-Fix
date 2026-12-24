@@ -1,4 +1,4 @@
-﻿Gemini Proxy Fix 2.0.0 — Windows 11 / Windows PowerShell 5.1
+﻿Gemini Proxy Fix 2.0.1 — Windows 11 / Windows PowerShell 5.1
 
 NEW IN 2.0
 Unified dashboard, filtered events, observed outage durations, self-check,
@@ -25,8 +25,10 @@ for YES before unblocking the two application scripts. Alternatively
 unblock the verified ZIP in Properties before extracting it. Or, from the
 extracted folder, run:
 Unblock-File -LiteralPath '.\proxy-recovery-tray.ps1', '.\github-update.ps1'
-AllSigned or
-Restricted require administrator-approved installation. No policy changes.
+Explicit AllSigned or Restricted require administrator-approved installation.
+If all scopes are Undefined and Windows defaults to Restricted, Setup or
+Install.cmd offers RemoteSigned only for Fix processes with your consent.
+No global or persistent policy is changed.
 
 AUTO CHECKS AND DIAGNOSTICS
 Auto-check and repair (1 min) is off by default. When enabled it checks the

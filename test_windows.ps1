@@ -46,7 +46,7 @@ $mcpAdapterPath=Join-Path $root 'gemini-proxy-mcp.ps1'
 $installManifestPath=Join-Path $root 'gemini-install-manifest.json'
 $readyPath=Join-Path $root 'gemini-tray-ready.json'
 $launcherPath=Join-Path $root 'gemini-proxy-fix-launcher.exe'
-$appVersion='2.0.0';$script:mcpCall=$false
+$appVersion='2.0.1';$script:mcpCall=$false
 function Get-OwnedTrayTask { [pscustomobject]@{State='Running'} }
 $utf8 = New-Object System.Text.UTF8Encoding($false)
 $upstream = '127.0.0.1:3067'

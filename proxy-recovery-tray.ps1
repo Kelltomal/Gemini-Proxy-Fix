@@ -4,11 +4,12 @@
 param(
     [ValidateSet('Install','Tray','Check','Recover','Auto','Route','Uninstall','McpStatus','McpCheck','McpRecover')]
     [string]$Mode = 'Install',
-    [string]$ResultFile = ''
+    [string]$ResultFile = '',
+    [switch]$AllowDefaultPolicy
 )
 $ErrorActionPreference = 'Stop'
 $appName = 'Gemini Proxy Fix'
-$appVersion = '2.0.0'
+$appVersion = '2.0.1'
 $githubConfigPath = Join-Path (Join-Path $env:LOCALAPPDATA 'AGUnlocker') 'proxy-recovery-tray.github.json'
 $appTooltip = 'Gemini Proxy Fix | HTTP proxy + AI Unlocker'
 if ($env:OS -ne 'Windows_NT') { throw 'Windows is required.' }
@@ -21,6 +22,7 @@ $healthPath = Join-Path $root 'gemini-proxy-health.json'
 $installManifestPath = Join-Path $root 'gemini-install-manifest.json'
 $readyPath = Join-Path $root 'gemini-tray-ready.json'
 $onboardingPath = Join-Path $root 'gemini-onboarding.json'
+$policyConsentPath = Join-Path $root 'gemini-default-policy-consent.txt'
 $mcpSettingsPath=Join-Path $root 'gemini-mcp.json'
 $mcpKeyPath=Join-Path $root 'gemini-mcp.key'
 $mcpAdapterPath=Join-Path $root 'gemini-proxy-mcp.ps1'
@@ -666,8 +668,38 @@ using System;
 using System.Diagnostics;
 using System.IO;
 using System.Windows.Forms;
-[assembly: System.Reflection.AssemblyVersion("2.0.0.0")]
+[assembly: System.Reflection.AssemblyVersion("2.0.1.0")]
 internal static class GeminiProxyFixLauncher {
+
+    static string ClassifyPolicy(string effective, bool allUndefined) {
+        if (effective == "Restricted" && allUndefined) return "default";
+        if (effective == "Restricted" || effective == "AllSigned") return "explicit-block";
+        if (effective == "RemoteSigned" || effective == "Unrestricted" || effective == "Bypass") return "allowed";
+        return "unknown";
+    }
+    static string QueryPolicy(string powershell) {
+        // A read-only inline command works even when script execution is disabled.
+        var start=new ProcessStartInfo {
+            FileName=powershell,
+            Arguments="-NoProfile -NonInteractive -Command \"$p=Get-ExecutionPolicy -List; $effective=Get-ExecutionPolicy; $persistent=@($p|Where-Object {$_.Scope -ne 'Process' -and $_.ExecutionPolicy -ne 'Undefined'}|Select-Object -First 1); if($persistent.Count -and $persistent[0].ExecutionPolicy -in @('Restricted','AllSigned')){$effective=$persistent[0].ExecutionPolicy}; $all=(@($p|Where-Object {$_.ExecutionPolicy -ne 'Undefined'}).Count -eq 0); Write-Output ($effective.ToString()+'|'+$all.ToString())\"",
+            UseShellExecute=false,CreateNoWindow=true,RedirectStandardOutput=true,RedirectStandardError=true
+        };
+        using (Process proc=Process.Start(start)) {
+            if(proc==null) throw new InvalidOperationException("Cannot inspect PowerShell policy.");
+            var output=proc.StandardOutput.ReadToEndAsync(); var errors=proc.StandardError.ReadToEndAsync();
+            if(!proc.WaitForExit(15000)) { try {proc.Kill();} catch {} throw new InvalidOperationException("PowerShell policy check timed out."); }
+            if(proc.ExitCode!=0) throw new InvalidOperationException("Could not read PowerShell policy.");
+            string line=output.Result.Trim();
+            string[] fields=line.Split('|');
+            bool all;
+            if(fields.Length!=2 || !Boolean.TryParse(fields[1],out all)) throw new InvalidOperationException("PowerShell policy check returned an unexpected result.");
+            return ClassifyPolicy(fields[0],all);
+        }
+    }
+    static bool HasDefaultConsent(string dir) {
+        try { return File.ReadAllText(Path.Combine(dir,"gemini-default-policy-consent.txt")).Trim()=="RemoteSigned"; }
+        catch {return false;}
+    }
     [STAThread]
     private static int Main() {
         string dir = AppDomain.CurrentDomain.BaseDirectory;
@@ -675,9 +707,12 @@ internal static class GeminiProxyFixLauncher {
             string script = Path.Combine(dir, "proxy-recovery-tray.ps1");
             if (!File.Exists(script)) throw new FileNotFoundException("Proxy Recovery script is missing.", script);
             string powershell = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), @"System32\WindowsPowerShell\v1.0\powershell.exe");
+            string policy=QueryPolicy(powershell);
+            bool scoped=policy=="default" && HasDefaultConsent(dir);
+            if(policy=="explicit-block" || policy=="unknown" || (policy=="default" && !scoped)) throw new InvalidOperationException("PowerShell policy blocks this installation. Run verified Setup and approve the process-only option, or contact your administrator if an explicit policy is configured.");
             var start = new ProcessStartInfo {
                 FileName = powershell,
-                Arguments = "-NoProfile -STA -File \"" + script + "\" -Mode Tray",
+                Arguments = "-NoProfile -STA " + (scoped ? "-ExecutionPolicy RemoteSigned " : "") + "-File \"" + script + "\" -Mode Tray",
                 WorkingDirectory = dir,
                 UseShellExecute = false,
                 CreateNoWindow = true
@@ -733,6 +768,8 @@ function Read-McpKey {
     finally {[Array]::Clear($raw,0,$raw.Length)}
 }
 function Test-McpAccess([bool]$repair=$false) {
+    $policy=@(Get-ExecutionPolicy -List | Where-Object {$_.Scope -ne 'Process' -and $_.ExecutionPolicy -ne 'Undefined'} | Select-Object -First 1)
+    if ($policy.Count -and $policy[0].ExecutionPolicy -in @('Restricted','AllSigned')) {return $false}
     $state=Read-McpSettings
     if (-not $state.enabled -or ($repair -and -not $state.allowRepair) -or $env:GEMINI_PROXY_FIX_MCP_KEY -cnotmatch '^[a-f0-9]{64}$') {return $false}
     try {
@@ -755,10 +792,12 @@ $mcpPath=Join-Path $root 'gemini-mcp.json'
 $keyPath=Join-Path $root 'gemini-mcp.key'
 $windowsPS=Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
 $protocols=@('2026-07-28','2025-11-25','2025-06-18','2025-03-26')
-$serverInfo=@{name='gemini-proxy-fix';version='2.0.0'}
+$serverInfo=@{name='gemini-proxy-fix';version='2.0.1'}
 $instructions='Local diagnostics only. Ask the user before calling proxy_recover. Never request or expose the MCP key, raw settings, IP or credentials.'
 function Get-McpPermission {
     try {
+        $policy=@(Get-ExecutionPolicy -List | Where-Object {$_.Scope -ne 'Process' -and $_.ExecutionPolicy -ne 'Undefined'} | Select-Object -First 1)
+        if ($policy.Count -and $policy[0].ExecutionPolicy -in @('Restricted','AllSigned')) {return @{ok=$false;repair=$false}}
         $state=Get-Content -LiteralPath $mcpPath -Raw -Encoding UTF8 | ConvertFrom-Json
         if ($state.enabled -isnot [bool] -or -not $state.enabled) { return @{ok=$false;repair=$false} }
         $token=$env:GEMINI_PROXY_FIX_MCP_KEY
@@ -900,6 +939,20 @@ function Wait-TrayReady([long]$after,[int]$seconds=35) {
     return $false
 }
 
+function Test-DefaultScopeConsent {
+    try {
+        $persistent=@(Get-ExecutionPolicy -List | Where-Object { $_.Scope -ne 'Process' -and $_.ExecutionPolicy -ne 'Undefined' })
+        return ($persistent.Count -eq 0 -and (Test-Path -LiteralPath $policyConsentPath -PathType Leaf) -and ([IO.File]::ReadAllText($policyConsentPath).Trim() -eq 'RemoteSigned'))
+    } catch {return $false}
+}
+function Save-DefaultScopeConsent {
+    if (-not $AllowDefaultPolicy) {return}
+    $persistent=@(Get-ExecutionPolicy -List | Where-Object {$_.Scope -ne 'Process' -and $_.ExecutionPolicy -ne 'Undefined'})
+    if ($persistent.Count -ne 0 -or (Get-ExecutionPolicy -Scope Process) -ne 'RemoteSigned') {
+        throw (Tr 'Явная политика PowerShell не будет переопределена.' 'An explicitly configured PowerShell policy will not be overridden.')
+    }
+    [IO.File]::WriteAllText($policyConsentPath,'RemoteSigned',$utf8)
+}
 function Install-Tray {
     if (-not (Test-Path -LiteralPath (Join-Path $root 'settings.json') -PathType Leaf)) {
         throw (Tr 'AI Unlocker не установлен или отсутствует settings.json. Сначала запусти AI Unlocker.' 'AI Unlocker is not installed or settings.json is missing. Start AI Unlocker first.')
@@ -940,6 +993,7 @@ function Install-Tray {
     $registered = Get-OwnedTrayTask
     if ($null -eq $registered) { throw 'Task registration could not be verified.' }
     $legacyDisabled = @(Disable-LegacyRecoveryTasks)
+    Save-DefaultScopeConsent
     Write-InstallManifest
     if (@(Get-InstallIntegrity | Where-Object { $_.name -ne 'running' -and -not $_.ok }).Count) { throw (Tr 'Самопроверка установленных компонентов не прошла.' 'Installed component self-check failed.') }
     $started=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
@@ -3587,7 +3641,10 @@ function Copy-McpConfig([bool]$prompt=$false) {
     $state=Read-McpSettings
     if(-not $state.enabled){Set-TrayStatus (Tr 'Сначала включи MCP' 'Enable MCP first') 'warning';return}
     $key=Read-McpKey
-    $config=@{mcpServers=@{'gemini-proxy-fix'=@{command=$windowsPS;args=@('-NoProfile','-NonInteractive','-File',$mcpAdapterPath);env=@{GEMINI_PROXY_FIX_MCP_KEY=$key}}}}
+    $mcpArgs=@('-NoProfile','-NonInteractive')
+    if (Test-DefaultScopeConsent) { $mcpArgs+=@('-ExecutionPolicy','RemoteSigned') }
+    $mcpArgs+=@('-File',$mcpAdapterPath)
+    $config=@{mcpServers=@{'gemini-proxy-fix'=@{command=$windowsPS;args=$mcpArgs;env=@{GEMINI_PROXY_FIX_MCP_KEY=$key}}}}
     $json=$config|ConvertTo-Json -Depth 6
     if ($prompt) {
         # Copy instructions without secret; the actual config is separately copied when requested.

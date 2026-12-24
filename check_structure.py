@@ -273,4 +273,17 @@ class TrayContract(unittest.TestCase):
         self.assertIn("function Test-SkippedVersion",updater)
         self.assertIn("gemini-update-skip.json",updater)
         self.assertIn("Skip this version",updater)
+    def test_default_restricted_policy_requires_local_consent(self):
+        launcher=Path('launcher.cs').read_text(encoding='utf-8-sig')
+        setup=Path('installer.cs').read_text(encoding='utf-8-sig')
+        cmd=Path('Install.cmd').read_text(encoding='utf-8-sig')
+        for source in (launcher,setup):
+            self.assertIn('ClassifyPolicy',source)
+            self.assertIn('Get-ExecutionPolicy -List',source)
+            self.assertIn('gemini-default-policy-consent.txt',source)
+            self.assertIn('-ExecutionPolicy RemoteSigned',source)
+            self.assertNotIn('-ExecutionPolicy Bypass',source)
+        self.assertIn('-AllowDefaultPolicy',cmd)
+        self.assertIn('function Test-DefaultScopeConsent',self.s)
+        self.assertIn('Get-ExecutionPolicy -Scope Process',self.s)
 if __name__ == '__main__': unittest.main()

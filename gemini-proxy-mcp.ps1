@@ -9,10 +9,12 @@ $mcpPath=Join-Path $root 'gemini-mcp.json'
 $keyPath=Join-Path $root 'gemini-mcp.key'
 $windowsPS=Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
 $protocols=@('2026-07-28','2025-11-25','2025-06-18','2025-03-26')
-$serverInfo=@{name='gemini-proxy-fix';version='2.0.0'}
+$serverInfo=@{name='gemini-proxy-fix';version='2.0.1'}
 $instructions='Local diagnostics only. Ask the user before calling proxy_recover. Never request or expose the MCP key, raw settings, IP or credentials.'
 function Get-McpPermission {
     try {
+        $policy=@(Get-ExecutionPolicy -List | Where-Object {$_.Scope -ne 'Process' -and $_.ExecutionPolicy -ne 'Undefined'} | Select-Object -First 1)
+        if ($policy.Count -and $policy[0].ExecutionPolicy -in @('Restricted','AllSigned')) {return @{ok=$false;repair=$false}}
         $state=Get-Content -LiteralPath $mcpPath -Raw -Encoding UTF8 | ConvertFrom-Json
         if ($state.enabled -isnot [bool] -or -not $state.enabled) { return @{ok=$false;repair=$false} }
         $token=$env:GEMINI_PROXY_FIX_MCP_KEY

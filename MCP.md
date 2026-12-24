@@ -21,7 +21,7 @@ The generated configuration uses actual absolute paths on your PC. Its shape is:
   }
 }
 ```
-Do not use placeholders literally. Copy the live configuration from the tray.
+Do not use placeholders literally. Copy the live configuration from the tray. On Windows with all policy scopes Undefined, if you approved scoped RemoteSigned at installation, the generated MCP arguments include -ExecutionPolicy RemoteSigned for that process only. Explicit restrictive policies remain respected.
 
 ## Tools
 | Tool | Input | Effect |

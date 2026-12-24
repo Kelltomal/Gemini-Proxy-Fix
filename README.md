@@ -52,7 +52,7 @@ This project is independent from AI Unlocker and does not provide VPN services o
 
 ## Installation
 
-1. Open [Releases](https://github.com/Kelltomal/Gemini-Proxy-Fix/releases/latest) and download the **Setup EXE** (recommended) or installer ZIP, not the automatic source-code archive. The EXE offers Install and Uninstall and is unsigned; verify the release digest before running. It will not change PowerShell execution policy.
+1. Open [Releases](https://github.com/Kelltomal/Gemini-Proxy-Fix/releases/latest) and download the **Setup EXE** (recommended) or installer ZIP, not the automatic source-code archive. The EXE offers Install and Uninstall and is unsigned; verify the release digest before running. It does not change persistent PowerShell execution policies; a process-only option is offered if the default is Restricted.
 2. Extract the full ZIP to a local folder.
 3. If an older copy is running, choose **Exit** from its tray menu. Run `Install.cmd`.
 4. The app installs its launcher and an interactive logon task for the current Windows user. No recurring scheduled task is created.
@@ -70,7 +70,7 @@ Alternatively, right-click the verified ZIP → **Properties → Unblock → App
 Unblock-File -LiteralPath '.\proxy-recovery-tray.ps1', '.\github-update.ps1'
 ```
 
-If `AllSigned` or `Restricted` applies, the installer stops. Contact your administrator for an approved installation. Check your policy with `Get-ExecutionPolicy -List`. [Microsoft's guidance](https://learn.microsoft.com/powershell/module/microsoft.powershell.utility/unblock-file?view=powershell-5.1). The installer does not change execution policy.
+If all five PowerShell execution-policy scopes are Undefined and Windows defaults to Restricted, Setup 2.0.1 asks to use RemoteSigned in Proxy Fix processes only. It records consent locally; it does not change Windows user or machine policy. If AllSigned or Restricted is explicitly configured, the installer stops. Contact your administrator for an approved installation. Check your policy with `Get-ExecutionPolicy -List`. [Microsoft's guidance](https://learn.microsoft.com/powershell/module/microsoft.powershell.utility/unblock-file?view=powershell-5.1). The installer does not change persistent execution policy or Group Policy.
 
 ## Configure your VPN client
 

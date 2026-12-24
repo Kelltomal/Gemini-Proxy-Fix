@@ -9,7 +9,7 @@ param(
     [int]$ParentPid = 0
 )
 $ErrorActionPreference = 'Stop'
-$componentVersion = '2.0.0'
+$componentVersion = '2.0.1'
 $root = Join-Path $env:LOCALAPPDATA 'AGUnlocker'
 $updateRoot = Join-Path $root 'gemini-updates'
 $taskName = 'AG Unlocker Proxy Recovery Tray'

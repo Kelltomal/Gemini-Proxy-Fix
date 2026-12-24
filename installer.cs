@@ -5,11 +5,11 @@ using System.IO.Compression;
 using System.Reflection;
 using System.Drawing;
 using System.Windows.Forms;
-[assembly: AssemblyVersion("2.0.0.0")]
+[assembly: AssemblyVersion("2.0.1.0")]
 [assembly: AssemblyTitle("Gemini Proxy Fix Setup")]
 internal static class GeminiProxyFixSetup {
     static readonly string[] Required = {"proxy-recovery-tray.ps1","github-update.ps1","version.json","update-source.json","Install.cmd","README.txt","launcher.cs"};
-    static readonly string[] Owned = {"proxy-recovery-tray.ps1","proxy-recovery-tray.ps1.previous","github-update.ps1","github-update.ps1.previous","gemini-proxy-fix-launcher.exe","gemini-proxy-fix-launcher.exe.previous","gemini-install-manifest.json","gemini-tray-ready.json","gemini-proxy-mcp.ps1","gemini-mcp.key","gemini-mcp.json"};
+    static readonly string[] Owned = {"proxy-recovery-tray.ps1","proxy-recovery-tray.ps1.previous","github-update.ps1","github-update.ps1.previous","gemini-proxy-fix-launcher.exe","gemini-proxy-fix-launcher.exe.previous","gemini-install-manifest.json","gemini-tray-ready.json","gemini-proxy-mcp.ps1","gemini-mcp.key","gemini-mcp.json","gemini-default-policy-consent.txt"};
     static string Root { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"AGUnlocker"); } }
     static string PS { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows),@"System32\WindowsPowerShell\v1.0\powershell.exe"); } }
     static bool Ru { get { return System.Globalization.CultureInfo.CurrentUICulture.TwoLetterISOLanguageName == "ru"; } }
@@ -26,12 +26,63 @@ internal static class GeminiProxyFixSetup {
             if(count!=1) throw new InvalidDataException("Missing or duplicate payload entry: "+name);
         }
     }
+
+    static string ClassifyPolicy(string effective, bool allUndefined) {
+        if (effective == "Restricted" && allUndefined) return "default";
+        if (effective == "Restricted" || effective == "AllSigned") return "explicit-block";
+        if (effective == "RemoteSigned" || effective == "Unrestricted" || effective == "Bypass") return "allowed";
+        return "unknown";
+    }
+    static string QueryPolicy(string powershell) {
+        // A read-only inline command works even when script execution is disabled.
+        var start=new ProcessStartInfo {
+            FileName=powershell,
+            Arguments="-NoProfile -NonInteractive -Command \"$p=Get-ExecutionPolicy -List; $effective=Get-ExecutionPolicy; $persistent=@($p|Where-Object {$_.Scope -ne 'Process' -and $_.ExecutionPolicy -ne 'Undefined'}|Select-Object -First 1); if($persistent.Count -and $persistent[0].ExecutionPolicy -in @('Restricted','AllSigned')){$effective=$persistent[0].ExecutionPolicy}; $all=(@($p|Where-Object {$_.ExecutionPolicy -ne 'Undefined'}).Count -eq 0); Write-Output ($effective.ToString()+'|'+$all.ToString())\"",
+            UseShellExecute=false,CreateNoWindow=true,RedirectStandardOutput=true,RedirectStandardError=true
+        };
+        using (Process proc=Process.Start(start)) {
+            if(proc==null) throw new InvalidOperationException("Cannot inspect PowerShell policy.");
+            var output=proc.StandardOutput.ReadToEndAsync(); var errors=proc.StandardError.ReadToEndAsync();
+            if(!proc.WaitForExit(15000)) { try {proc.Kill();} catch {} throw new InvalidOperationException("PowerShell policy check timed out."); }
+            if(proc.ExitCode!=0) throw new InvalidOperationException("Could not read PowerShell policy.");
+            string line=output.Result.Trim();
+            string[] fields=line.Split('|');
+            bool all;
+            if(fields.Length!=2 || !Boolean.TryParse(fields[1],out all)) throw new InvalidOperationException("PowerShell policy check returned an unexpected result.");
+            return ClassifyPolicy(fields[0],all);
+        }
+    }
+    static bool HasDefaultConsent(string dir) {
+        try { return File.ReadAllText(Path.Combine(dir,"gemini-default-policy-consent.txt")).Trim()=="RemoteSigned"; }
+        catch {return false;}
+    }
+
+    static bool ChooseScopedPolicy(string mode) {
+        string policy=QueryPolicy(PS);
+        if(policy=="explicit-block" || policy=="unknown") throw new InvalidOperationException(T("PowerShell запрещает запуск неподписанных сценариев явно заданной политикой. Обратись к администратору. Политика не изменена.","An explicit PowerShell policy blocks unsigned scripts. Contact your administrator. Policy was not changed."));
+        if(policy!="default")return false;
+        if(HasDefaultConsent(Root))return true;
+        if(MessageBox.Show(T("Windows использует Restricted по умолчанию. Разрешить RemoteSigned только для процессов Gemini Proxy Fix? Настройки текущего пользователя, компьютера и групповые политики не меняются. Запускай только проверенный релиз.","Windows uses the default Restricted policy. Allow RemoteSigned only for Gemini Proxy Fix processes? User, machine and Group Policy settings are unchanged. Run only a verified release."),"Gemini Proxy Fix",MessageBoxButtons.YesNo,MessageBoxIcon.Question)!=DialogResult.Yes) throw new OperationCanceledException(T("Установка отменена.","Installation canceled."));
+        return true;
+    }
     static int RunPowerShell(string script,string mode,string dir) {
-        var info=new ProcessStartInfo {FileName=PS,Arguments="-NoProfile -STA -File \""+script+"\" -Mode "+mode,WorkingDirectory=dir,UseShellExecute=false,CreateNoWindow=true};
+        bool scoped=ChooseScopedPolicy(mode);
+        string args="-NoProfile -STA "+(scoped?"-ExecutionPolicy RemoteSigned ":"")+"-File \""+script+"\" -Mode "+mode;
+        if(scoped && mode=="Install") args+=" -AllowDefaultPolicy";
+        var info=new ProcessStartInfo {FileName=PS,Arguments=args,WorkingDirectory=dir,UseShellExecute=false,CreateNoWindow=true,RedirectStandardOutput=true,RedirectStandardError=true};
         using(Process process=Process.Start(info)) {
             if(process==null)throw new InvalidOperationException("PowerShell failed to start.");
+            var output=process.StandardOutput.ReadToEndAsync(); var errors=process.StandardError.ReadToEndAsync();
             process.WaitForExit();
-            if(process.ExitCode!=0) throw new InvalidOperationException(T("Операция не завершилась. Проверь политику PowerShell и закрой предыдущий трей.","Operation failed. Check PowerShell policy and close the previous tray.")+" ("+process.ExitCode+")");
+            if(process.ExitCode!=0) {
+                string detail=errors.Result.Trim();
+                if(detail.Length==0)detail=output.Result.Trim();
+                if(detail.Length==0)detail=T("Подробнее в сообщении установщика или журнале.","See the installer message or log for details.");
+                if(detail.Length>1200)detail=detail.Substring(0,1200)+"…";
+                string log=Path.Combine(Path.GetTempPath(),"GeminiProxyFix-setup-error.log");
+                try{File.WriteAllText(log,errors.Result+Environment.NewLine+output.Result);}catch{}
+                throw new InvalidOperationException(T("Операция завершилась с ошибкой: ","Operation failed: ")+process.ExitCode+Environment.NewLine+detail+Environment.NewLine+log);
+            }
             return 0;
         }
     }
@@ -60,7 +111,11 @@ internal static class GeminiProxyFixSetup {
     [STAThread]
     static int Main(string[] args) {
         try {
-            if(args.Length==1 && args[0]=="--self-test") { using(ZipArchive zip=OpenPayload())Validate(zip);return 0; }
+            if(args.Length==1 && args[0]=="--self-test") { 
+                using(ZipArchive zip=OpenPayload())Validate(zip);
+                if(ClassifyPolicy("Restricted",true)!="default" || ClassifyPolicy("Restricted",false)!="explicit-block" || ClassifyPolicy("AllSigned",false)!="explicit-block" || ClassifyPolicy("RemoteSigned",false)!="allowed")return 2;
+                return 0;
+            }
             Application.EnableVisualStyles();Application.SetCompatibleTextRenderingDefault(false);
             if(args.Length==1 && args[0]=="--uninstall") { Remove();return 0; }
             using(Form form=new Form{Text="Gemini Proxy Fix 2.0",ClientSize=new Size(490,218),FormBorderStyle=FormBorderStyle.FixedDialog,StartPosition=FormStartPosition.CenterScreen,MaximizeBox=false,MinimizeBox=false,AutoScaleMode=AutoScaleMode.Dpi}) {
@@ -74,6 +129,6 @@ internal static class GeminiProxyFixSetup {
                 if(answer==DialogResult.Yes)Install();else if(answer==DialogResult.No)Remove();
             }
             return 0;
-        } catch(Exception e) {MessageBox.Show(e.Message,"Gemini Proxy Fix",MessageBoxButtons.OK,MessageBoxIcon.Error);return 1;}
+        } catch(OperationCanceledException) {return 1;} catch(Exception e) {MessageBox.Show(e.Message,"Gemini Proxy Fix",MessageBoxButtons.OK,MessageBoxIcon.Error);return 1;}
     }
 }
