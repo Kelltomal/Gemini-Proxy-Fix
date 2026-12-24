@@ -1,4 +1,4 @@
-﻿Gemini Proxy Fix 1.9.2 — Windows 11 / Windows PowerShell 5.1
+﻿Gemini Proxy Fix 1.9.3 — Windows 11 / Windows PowerShell 5.1
 
 DOWNLOAD / DOCUMENTATION
 https://github.com/Kelltomal/Gemini-Proxy-Fix
@@ -32,6 +32,13 @@ HTTP 401 confirms reachability, not sign-in. ms is HTTP request duration.
 Routine checks and recoveries are silent. One critical alert per outage
 after three failed automatic repairs, with upstream reachable. Diagnostics
 are stored locally.
+
+ROUTE AND SAFETY
+IP, country and Google latency checks only on demand through both proxies.
+Click IP or country flag to copy; Cloudflare egress may differ from Gemini.
+Repair is blocked for unknown AI Unlocker settings or port conflicts.
+Export redacted diagnostics omits IPs, logs, process identities and paths.
+Roll back version prompts before installing the previous verified stable release.
 
 UPDATES AND LANGUAGE
 Stable updates are offered at startup and verified by SHA-256. Settings

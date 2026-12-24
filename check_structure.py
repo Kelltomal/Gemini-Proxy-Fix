@@ -244,4 +244,20 @@ class TrayContract(unittest.TestCase):
     def test_history_records_checks_and_seven_day_buckets(self):
         for name in ("function Write-HistorySample", "function Get-HistoryBuckets", "function Show-HistoryWindow", "gemini-proxy-history", "Write-HistorySample $result"):
             self.assertIn(name,self.s)
+    def test_safe_ip_lookup_and_export(self):
+        for name in ("function Convert-TraceResponse", "function Invoke-RouteProbe", "function Show-RouteWindow", "function New-RedactedReport", "cdn-cgi/trace", "Clipboard]::SetText"):
+            self.assertIn(name,self.s)
+    def test_repair_blocks_incompatible_settings_and_conflicts(self):
+        self.assertIn("function Get-CompatibilityStatus",self.s)
+        self.assertIn("function Get-PortOwners",self.s)
+        block=self.s.split("function Invoke-Recovery {")[1].split("function Test-CurrentTaskOwner")[0]
+        self.assertLess(block.index("Get-CompatibilityStatus"),block.index("Stop-ScheduledTask"))
+        self.assertIn("function Get-NextAction",self.s)
+    def test_rollback_and_system_appearance(self):
+        updater=Path('github-update.ps1').read_text(encoding='utf-8-sig')
+        self.assertIn("function Get-PreviousStableRelease",updater)
+        self.assertIn("Rollback",updater)
+        self.assertIn("function Get-WindowsTheme",self.s)
+        self.assertIn("SetProcessDpiAwarenessContext",self.s)
+        self.assertIn("function Apply-WindowTheme",self.s)
 if __name__ == '__main__': unittest.main()

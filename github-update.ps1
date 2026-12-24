@@ -1,6 +1,6 @@
 ﻿[CmdletBinding()]
 param(
-    [ValidateSet('Check','Apply')][string]$Mode = 'Check',
+    [ValidateSet('Check','Apply','Rollback')][string]$Mode = 'Check',
     [string]$Repository = '',
     [string]$CurrentVersion = '1.8.1',
     [string]$ResultFile = '',
@@ -53,10 +53,7 @@ function Write-Result($value) {
 function Write-UpdateLog([string]$message) {
     try { Add-Content -LiteralPath (Join-Path $root 'proxy-recovery.log') -Value ('{0:yyyy-MM-dd HH:mm:ss} Update: {1}' -f (Get-Date), $message) -Encoding UTF8 } catch {}
 }
-function Get-LatestStableRelease([string]$repo) {
-    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-    $headers = @{Accept='application/vnd.github+json';'User-Agent'='GeminiProxyFix-Update'}
-    $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/releases/latest" -Headers $headers -TimeoutSec 15
+function Convert-ReleaseMetadata($release,[string]$repo) {
     if ($release.draft -or $release.prerelease -or $release.tag_name -notmatch '^v(\d+\.\d+\.\d+)$') {
         throw (Tr 'Последний релиз не является стабильным semver-релизом.' 'The latest release is not a stable semantic version.')
     }
@@ -74,12 +71,39 @@ function Get-LatestStableRelease([string]$repo) {
     }
     return [pscustomobject]@{version=$releaseVersion;tag=$tag;name=$name;url=$expectedUrl;hash=$hash;size=[long]$asset.size;notes=[string]$release.body}
 }
-function Show-UpdatePrompt($release,[string]$repo) {
+function Get-LatestStableRelease([string]$repo) {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    $headers = @{Accept='application/vnd.github+json';'User-Agent'='GeminiProxyFix-Update'}
+    $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/releases/latest" -Headers $headers -TimeoutSec 15
+    return (Convert-ReleaseMetadata $release $repo)
+}
+function Select-PreviousStableRelease($releases,[string]$version,[string]$repo) {
+    $candidates = @()
+    foreach ($release in $releases) {
+        if ($release.draft -or $release.prerelease -or $release.tag_name -notmatch '^v(\d+\.\d+\.\d+)$') { continue }
+        if ([version]$Matches[1] -ge [version]$version) { continue }
+        # Only archives with a verified release digest are eligible.
+        try { $candidates += Convert-ReleaseMetadata $release $repo } catch {}
+    }
+    return ($candidates | Sort-Object @{Expression={[version]$_.version};Descending=$true} | Select-Object -First 1)
+}
+function Get-PreviousStableRelease([string]$repo) {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    $headers = @{Accept='application/vnd.github+json';'User-Agent'='GeminiProxyFix-Update'}
+    $releases = Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/releases?per_page=30" -Headers $headers -TimeoutSec 15
+    $release = Select-PreviousStableRelease $releases $CurrentVersion $repo
+    if (-not $release) { throw (Tr 'Предыдущий проверяемый релиз не найден.' 'No previous verifiable release was found.') }
+    return $release
+}
+function Show-UpdatePrompt($release,[string]$repo,[bool]$rollback=$false) {
     Add-Type -AssemblyName System.Windows.Forms
     Add-Type -AssemblyName System.Drawing
     $form = New-Object Windows.Forms.Form
-    $form.Text = (Tr 'Gemini Proxy Fix | Обновление' 'Gemini Proxy Fix | Update')
+    $form.Text = if ($rollback) { Tr 'Gemini Proxy Fix | Откат' 'Gemini Proxy Fix | Rollback' } else { Tr 'Gemini Proxy Fix | Обновление' 'Gemini Proxy Fix | Update' }
     $form.ClientSize = [Drawing.Size]::new(490,290)
+    $form.AutoScaleDimensions=[Drawing.SizeF]::new(96,96)
+    $form.AutoScaleMode=[Windows.Forms.AutoScaleMode]::Dpi
+    $form.AutoScroll=$true
     $form.StartPosition = [Windows.Forms.FormStartPosition]::CenterScreen
     $form.FormBorderStyle = [Windows.Forms.FormBorderStyle]::FixedDialog
     $form.MinimizeBox = $false
@@ -89,7 +113,7 @@ function Show-UpdatePrompt($release,[string]$repo) {
     $form.TopMost = $true
     $form.Font = [Drawing.Font]::new('Segoe UI', [single]10)
     $title = New-Object Windows.Forms.Label
-    $title.Text = (Tr 'Доступно обновление' 'Update available')
+    $title.Text = if ($rollback) { Tr 'Вернуться к прошлой версии?' 'Roll back to previous version?' } else { Tr 'Доступно обновление' 'Update available' }
     $title.Font = [Drawing.Font]::new('Segoe UI',[single]18,[Drawing.FontStyle]::Bold)
     $title.Location = [Drawing.Point]::new(22,18); $title.Size = [Drawing.Size]::new(446,38)
     $form.Controls.Add($title)
@@ -106,7 +130,7 @@ function Show-UpdatePrompt($release,[string]$repo) {
     $notes.ForeColor = $form.ForeColor
     $notes.BorderStyle = [Windows.Forms.BorderStyle]::FixedSingle
     $notes.Location = [Drawing.Point]::new(22,98); $notes.Size = [Drawing.Size]::new(446,103)
-    $body = $release.notes
+    $body = if ($rollback) { (Tr 'Настройки сохранятся. После отката выбери «Позже», если старая версия предложит обновиться. ' 'Settings are preserved. After rollback, choose Later if the prior version offers an update. ') + $release.notes } else { $release.notes }
     if ($body.Length -gt 1000) { $body = $body.Substring(0,1000) + '…' }
     $notes.Text = (Tr "Источник: github.com/$repo" "Source: github.com/$repo") + [Environment]::NewLine + [Environment]::NewLine + $body
     $form.Controls.Add($notes)
@@ -117,12 +141,21 @@ function Show-UpdatePrompt($release,[string]$repo) {
     $later.ForeColor = $form.ForeColor; $later.BackColor = [Drawing.Color]::FromArgb(39,53,75)
     $form.Controls.Add($later)
     $install = New-Object Windows.Forms.Button
-    $install.Text = (Tr 'Обновить' 'Update'); $install.DialogResult = [Windows.Forms.DialogResult]::Yes
+    $install.Text = if ($rollback) { Tr 'Откатить' 'Roll back' } else { Tr 'Обновить' 'Update' }; $install.DialogResult = [Windows.Forms.DialogResult]::Yes
     $install.Location = [Drawing.Point]::new(252,228); $install.Size = [Drawing.Size]::new(216,42)
     $install.FlatStyle = [Windows.Forms.FlatStyle]::Flat
     $install.ForeColor = [Drawing.Color]::White; $install.BackColor = [Drawing.Color]::FromArgb(48,112,210)
     $form.Controls.Add($install)
     $form.AcceptButton = $install; $form.CancelButton = $later
+    $light=$true
+    try { $light = ((Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' -Name AppsUseLightTheme).AppsUseLightTheme -ne 0) } catch {}
+    if ($light -or [Windows.Forms.SystemInformation]::HighContrast) {
+        $form.BackColor=[Drawing.SystemColors]::Window; $form.ForeColor=[Drawing.SystemColors]::WindowText
+        $notes.BackColor=[Drawing.SystemColors]::Window; $notes.ForeColor=$form.ForeColor
+        $version.ForeColor=[Drawing.SystemColors]::WindowText
+        $later.BackColor=[Drawing.SystemColors]::Control; $later.ForeColor=[Drawing.SystemColors]::ControlText
+        $install.BackColor=[Drawing.SystemColors]::Highlight; $install.ForeColor=[Drawing.SystemColors]::HighlightText
+    }
     try { return ($form.ShowDialog() -eq [Windows.Forms.DialogResult]::Yes) }
     finally { $form.Dispose() }
 }
@@ -146,14 +179,14 @@ function Extract-Release([string]$archive,[string]$destination,[string]$version)
     if ($scriptText -notmatch $versionPattern) { throw (Tr 'Версия скрипта не совпадает с релизом.' 'The script version does not match the release.') }
     return (Join-Path $destination 'proxy-recovery-tray.ps1')
 }
-function Check-Update {
+function Check-Update([bool]$rollback=$false) {
     $repo = Normalize-Repository $Repository
-    $release = Get-LatestStableRelease $repo
-    if ([version]$release.version -le [version]$CurrentVersion) {
+    $release = if ($rollback) { Get-PreviousStableRelease $repo } else { Get-LatestStableRelease $repo }
+    if (-not $rollback -and [version]$release.version -le [version]$CurrentVersion) {
         Write-Result @{ok=$true;action='none';message=(Tr 'Установлена актуальная версия.' 'You have the latest version.')}
         return
     }
-    if (-not (Show-UpdatePrompt $release $repo)) {
+    if (-not (Show-UpdatePrompt $release $repo $rollback)) {
         Write-Result @{ok=$true;action='none';message=(Tr 'Обновление отложено.' 'Update postponed.')}
         return
     }
@@ -223,10 +256,11 @@ function Apply-Update {
 }
 try {
     if ($Mode -eq 'Check') { Check-Update }
+    elseif ($Mode -eq 'Rollback') { Check-Update $true }
     else { Apply-Update }
 } catch {
     Write-UpdateLog $_.Exception.Message
-    if ($Mode -eq 'Check') { Write-Result @{ok=$false;action='none';message=$_.Exception.Message} }
+    if ($Mode -in @('Check','Rollback')) { Write-Result @{ok=$false;action='none';message=$_.Exception.Message} }
     else {
         Add-Type -AssemblyName System.Windows.Forms
         [void][Windows.Forms.MessageBox]::Show((Tr "Обновление не завершено: " "Update did not complete: ") + $_.Exception.Message, 'Gemini Proxy Fix', [Windows.Forms.MessageBoxButtons]::OK, [Windows.Forms.MessageBoxIcon]::Error)

@@ -14,14 +14,16 @@ function Get-Ast([string]$name) {
     return $ast
 }
 $ast = Get-Ast 'proxy-recovery-tray.ps1'
-[void](Get-Ast 'github-update.ps1')
+$updaterAst = Get-Ast 'github-update.ps1'
 Assert-True $true 'Both PowerShell scripts parse cleanly'
 $names = @('Tr','Normalize-LocalProxy','New-Result','New-Diagnostic','Invoke-CheckOnly',
     'New-HealthState','Read-HealthState','Write-HealthState','Get-RepairDelaySeconds','Update-HealthState',
     'Invoke-RepairAndVerify','Invoke-AutoRecovery','Invoke-HealthOperation','Read-AutoRecoveryEnabled',
     'New-ProxyProfiles','Read-ProxyProfiles','Read-ProxySelection','Save-ProxyProfile','Save-ProxySelection',
     'New-HistorySample','Write-HistorySample','Read-HistorySamples','Get-HistoryBuckets','Update-NetworkCheck',
-    'Get-HistoryReason','Format-HealthTime','Add-HistoryBar','Update-HistoryView')
+    'Get-HistoryReason','Format-HealthTime','Add-HistoryBar','Update-HistoryView',
+    'Test-SettingsSchema','Get-NextAction','Convert-TraceResponse','Get-CountryName','Get-CountryFlag','New-CountryFlagImage',
+    'New-RedactedReport','Get-ReportNumber','Get-WindowsTheme','Apply-WindowTheme')
 foreach ($name in $names) {
     $definition = @($ast.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name}, $true))
     Assert-True ($definition.Count -eq 1) "Found production function $name"
@@ -44,6 +46,9 @@ $script:explicitUpstream = $false
 $script:probeUp = $true; $script:probeLocal = $true; $script:agListener = $true
 $script:serviceState = 'Running'; $script:repairCalls = 0
 $script:repairWorks = $false
+$script:compatibility = 'compatible'; $script:foreignListener = $false
+function Get-CompatibilityStatus { return $script:compatibility }
+function Get-PortOwners([int]$port) { if ($script:foreignListener -and $port -eq 53129) { [pscustomobject]@{port=53129;pid=1234;name='other_process'} } }
 # Only external I/O boundaries are replaced. All decisions use the production functions.
 function Get-ProxyProbe([string]$proxy) {
     $ok = if ($proxy -eq $localProxy) { $script:probeLocal } else { $script:probeUp }
@@ -170,6 +175,45 @@ try {
     Write-HistorySample $result $now
     Assert-True (-not (Test-Path -LiteralPath $oldPath)) 'Daily history outside the retention window is pruned'
 
+    Assert-True (Test-SettingsSchema ([pscustomobject]@{own_proxy='127.0.0.1:3067';own_proxy_enabled=$true;custom_dns='9.9.9.9';own_proxy_at=[long]123})) 'Known AI Unlocker schema accepted'
+    Assert-True (-not (Test-SettingsSchema ([pscustomobject]@{own_proxy=@{port=3067};own_proxy_enabled='true';custom_dns='9.9.9.9'}))) 'Changed AI Unlocker schema rejected'
+    Assert-True (-not (Test-SettingsSchema ([pscustomobject]@{own_proxy='';own_proxy_enabled=$false}))) 'Missing known fields rejected'
+    $script:probeUp=$true;$script:probeLocal=$false;$script:serviceState='Running';$script:agListener=$true
+    $script:configError='';$script:explicitUpstream=$false
+    $beforeCalls=$script:repairCalls
+    $script:compatibility='unknown_schema'
+    $result=Invoke-HealthOperation 'Auto'
+    Assert-True ($result.diagnostic.state -eq 'compatibility' -and $script:repairCalls -eq $beforeCalls -and -not $result.notify) 'Incompatible settings block automatic repair'
+    $result=Invoke-HealthOperation 'Recover'
+    Assert-True ($result.diagnostic.state -eq 'compatibility' -and $script:repairCalls -eq $beforeCalls) 'Incompatible settings block manual repair'
+    $script:compatibility='compatible'; $script:foreignListener=$true
+    $result=Invoke-HealthOperation 'Auto'
+    Assert-True ($result.diagnostic.state -eq 'conflict' -and $result.diagnostic.conflicts[0].pid -eq 1234 -and $script:repairCalls -eq $beforeCalls) 'Foreign listener is identified without terminating or restarting'
+    $result=Invoke-HealthOperation 'Recover'
+    Assert-True ($result.diagnostic.state -eq 'conflict' -and $script:repairCalls -eq $beforeCalls) 'Conflict also blocks manual repair'
+    Assert-True ((Get-NextAction $result.diagnostic) -match 'release the port') 'Conflict recommends a concrete non-destructive action'
+    $trace=Convert-TraceResponse @('ip=203.0.113.42','loc=FI','uag=secret-user-agent','colo=HEL')
+    Assert-True ($trace.ip -eq '203.0.113.42' -and $trace.country -eq 'FI') 'Cloudflare trace extracts only validated IP and country'
+    $trace=Convert-TraceResponse @('ip=invalid','loc=US')
+    Assert-True (-not $trace.ip -and -not $trace.country) 'Invalid IP cannot produce a country result'
+    $trace=Convert-TraceResponse @('ip=2001:db8::1','loc=US')
+    Assert-True ($trace.ip -eq '2001:db8::1' -and (Get-CountryFlag 'US').Length -eq 4 -and (Get-CountryName 'US') -eq 'United States') 'IPv6, country name and flag supported'
+    $health=Read-HealthState
+    $health.lastDiagnostic | Add-Member -NotePropertyName upstreamAddress -NotePropertyValue 'private-IP-123' -Force
+    $health.lastDiagnostic | Add-Member -NotePropertyName googleMs -NotePropertyValue 'secret-token-456' -Force
+    $report=New-RedactedReport $health '1.9.3' | ConvertTo-Json -Depth 5
+    Assert-True ($report -notmatch 'private-IP-123|secret-token-456|other_process|1234|upstreamAddress' -and $report -match 'conflictCount') 'Export report excludes IPs, raw fields, process names and PIDs'
+    foreach ($name in @('Convert-ReleaseMetadata','Select-PreviousStableRelease')) {
+        $definition=@($updaterAst.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name},$true))
+        Assert-True ($definition.Count -eq 1) "Found updater function $name"
+        Invoke-Expression $definition[0].Extent.Text
+    }
+    function TestRelease([string]$v,[bool]$pre=$false,[bool]$bad=$false) {
+        $name='Gemini-Proxy-Fix-v'+$v+'.zip'
+        return [pscustomobject]@{tag_name="v$v";draft=$false;prerelease=$pre;body='Test';assets=@([pscustomobject]@{name=$name;state='uploaded';size=123;digest=$(if($bad){'missing'}else{'sha256:'+('a'*64)});browser_download_url="https://github.com/owner/repo/releases/download/v$v/$name"})}
+    }
+    $previous=Select-PreviousStableRelease @((TestRelease '1.9.0'),(TestRelease '1.9.2'),(TestRelease '1.9.3'),(TestRelease '1.9.4'),(TestRelease '1.9.2' $true),(TestRelease '1.9.2' $false $true)) '1.9.3' 'owner/repo'
+    Assert-True ($previous.version -eq '1.9.2' -and $previous.hash -eq ('a'*64)) 'Rollback chooses latest older verified stable package, never current or newer'
     # Compile the actual C# WinForms renderer and exercise its type construction.
     $source = Get-Content -LiteralPath 'proxy-recovery-tray.ps1' -Raw -Encoding UTF8
     $match = [regex]::Match($source, '(?s)\$rendererSource = @''\r?\n(.*?)\r?\n''@')
@@ -187,6 +231,12 @@ try {
     $addressHandler = $watcherType.GetMethod('Address',[Reflection.BindingFlags]'Static,NonPublic')
     [void]$addressHandler.Invoke($null,@($null,[EventArgs]::Empty))
     Assert-True ([GeminiNetworkWatcher]::Consume() -and -not [GeminiNetworkWatcher]::Consume()) 'Actual event callback emits one consumable signal'
+    $dpiMatch=[regex]::Match($source,'(?s)\$dpiSource = @''\r?\n(.*?)\r?\n''@')
+    Assert-True $dpiMatch.Success 'DPI awareness source found'
+    Add-Type -TypeDefinition $dpiMatch.Groups[1].Value
+    $flagImage=New-CountryFlagImage 'FI'
+    Assert-True ($flagImage.Width -eq 48 -and $flagImage.Height -eq 30) 'Native flag bitmap renders even without Windows flag emoji support'
+    $flagImage.Dispose()
     # Exercise history rendering against native WinForms controls without showing a window.
     $form = New-Object Windows.Forms.Form
     $a = New-Object Windows.Forms.Panel; $a.Size = [Drawing.Size]::new(652,80)
@@ -194,6 +244,9 @@ try {
     $tooltip = New-Object Windows.Forms.ToolTip
     $form.Tag = [pscustomobject]@{availability=$a;latency=$l;summary=(New-Object Windows.Forms.Label);scale=(New-Object Windows.Forms.Label);period=(New-Object Windows.Forms.Label);reasonTitle=(New-Object Windows.Forms.Label);reasons=(New-Object Windows.Forms.ListBox);tooltip=$tooltip}
     try {
+        $form.BackColor=[Drawing.Color]::FromArgb(14,21,32)
+        Apply-WindowTheme $form 'light'
+        Assert-True ($form.BackColor.R -gt 220 -and $form.ForeColor.R -lt 60) 'Light theme uses readable foreground and background'
         Update-HistoryView $form 24
         Assert-True ($a.Controls.Count -ge 24 -and $l.Controls.Count -eq 24 -and $form.Tag.reasons.Items.Count -gt 0) '24-hour native chart renders bars and failure reasons'
         Update-HistoryView $form 168

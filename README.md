@@ -28,6 +28,10 @@ A lightweight Windows tray companion for **[AI Unlocker](https://github.com/conf
 | Diagnostics and statistics | Last check, outage episodes, repair attempts, confirmed recoveries, and the next retry. |
 | Stability history | 24-hour and 7-day charts of observed availability and HTTP latency, with failure reasons. |
 | Tray notifications | Routine checks and recoveries are silent. One critical alert per outage after three consecutive unsuccessful repairs. |
+| Route inspection | On-demand IP, country flag with copy, and Google API HTTP latency through both proxies. |
+| Compatibility and conflicts | Check AI Unlocker settings schema and listening-port ownership; block repairs on unsupported settings or conflicts. |
+| Diagnostic export | Save a redacted JSON report, excluding IP addresses, process names/PIDs, paths, logs and credentials. |
+| Rollback | Select the previous verifiable stable GitHub release and confirm the downgrade. |
 | Log | Opens Notepad++ in monitoring mode if available; falls back to Windows Notepad. |
 | Updates and language | GitHub release checks on startup, SHA-256 verification, and English/Russian UI with automatic language selection. |
 
@@ -83,6 +87,16 @@ Open **Diagnostics and statistics** for a snapshot of the latest check. The thre
 Open **Stability history** for 24 hourly or 28 six-hour buckets (24 hours or 7 days). Green shows successful checks, red shows failures, gray means no samples. Hover over bars for values; the failure list records the original cause even when an automatic repair succeeds. Availability is the share of measured successful checks, not continuous uptime. Latency is the average of successful Gemini HTTP measurements; periods without checks are not treated as outages. History starts in 1.9.2 and is retained locally for a rolling week.
 
 Routine results remain visible in the tray and diagnostics; notifications are silent except for one critical warning after three failed automatic repairs while the external proxy is available. A healthy check resets the warning. Automatic checks do not overlap a running repair or update check. Uncheck the option to stop new automatic actions; a repair already underway finishes normally. Local statistics and preferences remain on your PC.
+
+## Route, diagnostics and rollback
+
+Select **IP, country and Google latency** to query the Cloudflare trace endpoint separately through each configured proxy and measure Google API HTTP response time. Click the IP to copy it; hover over the flag for the country name and click to copy that name. Windows flag emoji limitations are handled with built-in flag images for common countries. This lookup is manual only. Split tunneling may give Cloudflare a different egress from Gemini; the result is not proof of the Google route. No IP lookup is performed directly as a fallback.
+
+Diagnostics shows listening process names/PIDs locally and a recommended next action. Fix blocks repairs if the known settings schema changes or another process occupies an AI Unlocker port; it never terminates a conflicting process. **Export redacted diagnostics** saves only allowlisted state and counters. No raw logs, credentials, IPs, paths or process identities are included.
+
+**Roll back version** fetches the latest older stable release with a valid digest, asks for confirmation, and uses the verified staged installer. User preferences remain unchanged. After rollback choose Later if the prior version offers an update.
+
+The tray and windows follow the Windows app theme (including high contrast), with DPI-aware layouts. Windows may limit per-monitor DPI awareness in older hosts.
 
 ## Language
 
