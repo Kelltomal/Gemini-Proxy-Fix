@@ -18,10 +18,10 @@ Windows tests parse both scripts, compile the menu renderer, and simulate networ
 Make a change, test it, bump the version in the main script and `version.json`, then commit and push. Tag a new semantic version only after the Windows workflow passes.
 
 ```bash
-git tag v1.9.1
-git push origin v1.9.1
+git tag v1.9.2
+git push origin v1.9.2
 ```
 
-The tagged workflow runs Windows checks before building and publishing its release ZIP. Existing releases are never replaced. For local packaging: `python3 build-release.py v1.9.1 Kelltomal/Gemini-Proxy-Fix`.
+The tagged workflow runs Windows checks before building and publishing its release ZIP. Existing releases are never replaced. For local packaging: `python3 build-release.py v1.9.2 Kelltomal/Gemini-Proxy-Fix`.
 
 Describe what changed and what was not verified. Do not include real proxy settings, logs, access tokens, or personal paths in issues or commits.

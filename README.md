@@ -25,7 +25,7 @@ A lightweight Windows tray companion for **[AI Unlocker](https://github.com/conf
 | Restore proxy | Rechecks the upstream before changing AI Unlocker settings; only restarts the DNS task when necessary. |
 | Automatic recovery | Optional one-minute checks. Failed repairs back off for 2, 4, 8, and at most 15 minutes. |
 | Diagnostics and statistics | Last check, outage episodes, repair attempts, confirmed recoveries, and the next retry. |
-| Tray notifications | Automatic notifications appear on state changes, not on every check. |
+| Tray notifications | Routine checks and recoveries are silent. One critical alert per outage after three consecutive unsuccessful repairs. |
 | Log | Opens Notepad++ in monitoring mode if available; falls back to Windows Notepad. |
 | Updates and language | GitHub release checks on startup, SHA-256 verification, and English/Russian UI with automatic language selection. |
 
@@ -78,7 +78,7 @@ Check **Auto-check and repair (1 min)** in the tray menu. This is off by default
 
 Open **Diagnostics and statistics** for a snapshot of the latest check. The three stage indicators are independent. “ms” measures total HTTP request time, not ICMP ping. Outages count transitions to an unhealthy connection rather than repeated checks; a confirmed recovery is counted only if an unhealthy route is successfully repaired and passes a follow-up check.
 
-Automatic checks do not overlap a running repair or update check. Uncheck the option to stop new automatic actions; a repair already underway finishes normally. Local statistics and preferences remain on your PC.
+Routine results remain visible in the tray and diagnostics; notifications are silent except for one critical warning after three failed automatic repairs while the external proxy is available. A healthy check resets the warning. Automatic checks do not overlap a running repair or update check. Uncheck the option to stop new automatic actions; a repair already underway finishes normally. Local statistics and preferences remain on your PC.
 
 ## Language
 

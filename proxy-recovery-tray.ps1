@@ -8,7 +8,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $appName = 'Gemini Proxy Fix'
-$appVersion = '1.9.0'
+$appVersion = '1.9.1'
 $githubConfigPath = Join-Path (Join-Path $env:LOCALAPPDATA 'AGUnlocker') 'proxy-recovery-tray.github.json'
 $appTooltip = 'Gemini Proxy Fix | HTTP proxy + AI Unlocker'
 if ($env:OS -ne 'Windows_NT') { throw 'Windows is required.' }
@@ -199,7 +199,7 @@ function Invoke-CheckOnly {
 }
 function New-HealthState {
     return [pscustomobject]@{ schema = 1; checks = [long]0; outages = [long]0; repairAttempts = [long]0
-        successfulRecoveries = [long]0; failedRepairCount = [int]0; lastState = 'unknown'
+        successfulRecoveries = [long]0; failedRepairCount = [int]0; criticalNotified = $false; lastState = 'unknown'
         lastCheckAt = [long]0; lastFailureAt = [long]0; lastRecoveryAt = [long]0; nextRepairAt = [long]0
         lastDiagnostic = $null }
 }
@@ -213,6 +213,7 @@ function Read-HealthState {
                     $health.$key = [Math]::Max([long]0,[long]$saved.$key)
                 }
                 $health.failedRepairCount = [int][Math]::Min(4,[Math]::Max(0,[int]$saved.failedRepairCount))
+                if ($saved.criticalNotified -is [bool]) { $health.criticalNotified = $saved.criticalNotified }
                 if ($saved.lastState -in @('unknown','healthy','config','upstream','service','api','mismatch')) { $health.lastState = [string]$saved.lastState }
                 $health.lastDiagnostic = $saved.lastDiagnostic
             }
@@ -229,7 +230,7 @@ function Write-HealthState($health) {
 function Get-RepairDelaySeconds([int]$failedCount) {
     return [int][Math]::Min(900, (60 * [Math]::Pow(2,[Math]::Max(1,[Math]::Min(4,$failedCount)))))
 }
-function Update-HealthState($health, $result, [long]$now) {
+function Update-HealthState($health, $result, [long]$now, [bool]$automatic = $false) {
     if (-not $result.diagnostic) { return }
     $state = [string]$result.diagnostic.state
     $previous = [string]$health.lastState
@@ -253,9 +254,19 @@ function Update-HealthState($health, $result, [long]$now) {
             $health.nextRepairAt = $now + (Get-RepairDelaySeconds $health.failedRepairCount)
         }
     }
-    if ($state -eq 'healthy') { $health.failedRepairCount = 0; $health.nextRepairAt = [long]0 }
-    $result.notify = (($previous -ne $state -and ($previous -ne 'unknown' -or $state -ne 'healthy')) -or
-        ($result.repairSucceeded -and $initialFailure -and $state -eq 'healthy'))
+    if ($state -eq 'healthy') {
+        $health.failedRepairCount = 0; $health.nextRepairAt = [long]0; $health.criticalNotified = $false
+    }
+    # Routine outages and recoveries stay silent. Alert once only if three repairs
+    # failed and the confirmed upstream is healthy, and the local route is still broken.
+    $result.notify = $false
+    if ($automatic -and $result.repairAttempted -and -not $result.repairSucceeded -and
+        -not $result.ok -and $result.diagnostic.upstreamOk -and $result.diagnostic.serviceState -eq 'Running' -and
+        $state -in @('service','api','mismatch') -and $health.failedRepairCount -ge 3 -and -not $health.criticalNotified) {
+        $result.notify = $true
+        $health.criticalNotified = $true
+        $result.message = (Tr 'Длительный сбой: три попытки восстановления не помогли. ' 'Persistent outage: three repair attempts failed. ') + $result.message
+    }
     $health.lastCheckAt = $now
     $health.lastState = $state
     $health.lastDiagnostic = $result.diagnostic
@@ -299,13 +310,13 @@ function Invoke-AutoRecovery($health) {
 function Invoke-HealthOperation([string]$action) {
     $health = Read-HealthState
     if ($health.lastDiagnostic -and $health.lastDiagnostic.upstreamAddress -ne $upstream) {
-        $health.failedRepairCount = 0; $health.nextRepairAt = [long]0
+        $health.failedRepairCount = 0; $health.nextRepairAt = [long]0; $health.criticalNotified = $false
     }
     if ($action -eq 'Check') { $result = Invoke-CheckOnly }
     elseif ($action -eq 'Auto') { $result = Invoke-AutoRecovery $health }
     else { $result = Invoke-RepairAndVerify (Invoke-CheckOnly) }
     if ($result.diagnostic) {
-        Update-HealthState $health $result ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())
+        Update-HealthState $health $result ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds()) ($action -eq 'Auto')
         try { Write-HealthState $health }
         catch { try { Write-RecoveryLog ('Could not save health statistics: ' + $_.Exception.Message) } catch {} }
     }
@@ -2059,7 +2070,7 @@ function Set-TrayStatus([string]$message,[string]$state,[string]$detail = '') {
     }
 }
 
-function Show-TrayResult([string]$message, [bool]$ok, [bool]$quiet = $false) {
+function Show-TrayResult([string]$message, [bool]$ok, [bool]$quiet = $true) {
     if ($ok) { Set-TrayStatus (Tr 'Последняя операция успешна' 'Last operation successful') 'ok' $message }
     else { Set-TrayStatus (Tr 'Требуется проверка' 'Attention required') 'warning' $message }
     $script:tray.Icon = if ($ok) { $script:iconOK } else { $script:iconWarning }
@@ -2099,7 +2110,7 @@ function Start-TrayAction([string]$action) {
     } catch {
         $script:worker = $null
         Set-TrayBusy $false
-        Show-TrayResult ((Tr 'Не удалось запустить операцию: ' 'Could not start the operation: ') + $_.Exception.Message) $false ($action -eq 'Auto')
+        Show-TrayResult ((Tr 'Не удалось запустить операцию: ' 'Could not start the operation: ') + $_.Exception.Message) $false $true
     }
 }
 
@@ -2109,10 +2120,7 @@ function Save-ProxyFromMenu {
         $script:proxyInput.Text = $selected
         Set-TrayStatus (Tr 'Прокси сохранён' 'Proxy saved') 'idle' ((Tr 'Выбран ' 'Selected ') + $selected + (Tr '; Нажми «Восстановить прокси» для применения.' '; Select Restore proxy to apply it.'))
         $script:tray.Icon = $script:iconIdle
-        $script:tray.BalloonTipTitle = $appName
-        $script:tray.BalloonTipText = (Tr 'Адрес сохранён. Нажми «Восстановить прокси», чтобы применить его к AI Unlocker.' 'Address saved. Select Restore proxy to apply it to AI Unlocker.')
-        $script:tray.BalloonTipIcon = [Windows.Forms.ToolTipIcon]::Info
-        if (-not $script:menu.Visible) { $script:tray.ShowBalloonTip(4000) }
+        # Saving settings is a routine action; the menu status is sufficient.
     } catch { Show-TrayResult $_.Exception.Message $false }
 }
 
@@ -2621,11 +2629,11 @@ function Show-Tray {
         if ($null -eq $script:worker -or -not $script:worker.HasExited) { return }
         $script:timer.Stop()
         $exitCode = $script:worker.ExitCode
-        $quiet = $script:workerAction -eq 'Auto'
+        $quiet = $true
         try {
             if (Test-Path -LiteralPath $script:workerResult) {
                 $res = Get-Content -LiteralPath $script:workerResult -Raw -Encoding UTF8 | ConvertFrom-Json
-                if ($quiet -and $res.notify) { $quiet = $false }
+                if ($script:workerAction -eq 'Auto' -and $res.notify -and -not $res.ok) { $quiet = $false }
                 Refresh-HealthSummary
                 Show-TrayResult ([string]$res.message) ([bool]$res.ok -and $exitCode -eq 0) $quiet
             } else {

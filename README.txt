@@ -1,4 +1,4 @@
-﻿Gemini Proxy Fix 1.9.0 — Windows 11 / Windows PowerShell 5.1
+﻿Gemini Proxy Fix 1.9.1 — Windows 11 / Windows PowerShell 5.1
 
 DOWNLOAD / DOCUMENTATION
 https://github.com/Kelltomal/Gemini-Proxy-Fix
@@ -27,7 +27,9 @@ new automatic checks. Manual repair is always available.
 Diagnostics and statistics shows stage indicators, HTTP status, latency,
 outage episodes, repair attempts, verified recoveries and retry time.
 HTTP 401 confirms reachability, not sign-in. ms is HTTP request duration.
-The tray notifies on changes in state. Diagnostics are stored locally.
+Routine checks and recoveries are silent. One critical alert per outage
+after three failed automatic repairs, with upstream reachable. Diagnostics
+are stored locally.
 
 UPDATES AND LANGUAGE
 Stable updates are offered at startup and verified by SHA-256. Settings

@@ -222,4 +222,12 @@ class TrayContract(unittest.TestCase):
         self.assertIn('test_windows.ps1',workflow)
         self.assertIn('needs: windows-checks',workflow)
         self.assertIn("startsWith(github.ref, 'refs/tags/v')",workflow)
+    def test_only_critical_notifications_once_per_outage(self):
+        self.assertIn('criticalNotified = $false',self.s)
+        self.assertIn('$saved.criticalNotified -is [bool]',self.s)
+        self.assertIn('$health.failedRepairCount -ge 3',self.s)
+        self.assertIn('-not $health.criticalNotified',self.s)
+        self.assertIn("$script:workerAction -eq 'Auto' -and $res.notify",self.s)
+        self.assertIn('[bool]$quiet = $true',self.s)
+        self.assertEqual(self.s.count('ShowBalloonTip(4000)'), 1)
 if __name__ == '__main__': unittest.main()

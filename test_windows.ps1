@@ -67,38 +67,55 @@ try {
     $script:probeUp = $false
     $result = Invoke-HealthOperation 'Auto'
     Assert-True (-not $result.ok -and $result.diagnostic.state -eq 'upstream' -and $script:repairCalls -eq 0) 'Unavailable upstream never triggers repair'
-    Assert-True $result.notify 'New outage notifies once'
+    Assert-True (-not $result.notify) 'A routine outage remains silent'
     $result = Invoke-HealthOperation 'Auto'
     Assert-True (-not $result.notify -and (Read-HealthState).outages -eq 1) 'Repeated outage does not notify or count again'
     $script:probeUp = $true; $script:probeLocal = $false; $script:serviceState = 'Ready'; $script:agListener = $false
     $result = Invoke-HealthOperation 'Auto'
-    Assert-True ($result.diagnostic.state -eq 'service' -and $script:repairCalls -eq 0) 'Stopped AI Unlocker is not restarted by auto mode'
+    Assert-True ($result.diagnostic.state -eq 'service' -and $script:repairCalls -eq 0 -and -not $result.notify) 'Stopped AI Unlocker is not restarted by auto mode'
     $script:serviceState = 'Running'; $script:agListener = $true
     $result = Invoke-HealthOperation 'Auto'
     $health = Read-HealthState
-    Assert-True ($result.diagnostic.state -eq 'api' -and $script:repairCalls -eq 1 -and $health.failedRepairCount -eq 1 -and $health.nextRepairAt -gt [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()) 'First failed repair persists a retry delay'
+    Assert-True ($result.diagnostic.state -eq 'api' -and $script:repairCalls -eq 1 -and $health.failedRepairCount -eq 1 -and $health.nextRepairAt -gt [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() -and -not $result.notify) 'First failed repair persists a retry delay and stays silent'
     $result = Invoke-HealthOperation 'Auto'
     Assert-True ($script:repairCalls -eq 1 -and -not $result.notify) 'Cooldown suppresses repeated repair while checks continue'
     $health.nextRepairAt = 0; Write-HealthState $health
     $result = Invoke-HealthOperation 'Auto'
     $health = Read-HealthState
-    Assert-True ($script:repairCalls -eq 2 -and $health.failedRepairCount -eq 2) 'Next failed repair increases the cooldown'
+    Assert-True ($script:repairCalls -eq 2 -and $health.failedRepairCount -eq 2 -and -not $result.notify) 'Second failed repair increases the cooldown and stays silent'
     Assert-True ((Get-RepairDelaySeconds 1) -eq 120 -and (Get-RepairDelaySeconds 2) -eq 240 -and (Get-RepairDelaySeconds 3) -eq 480 -and (Get-RepairDelaySeconds 4) -eq 900) 'Backoff is bounded at 15 minutes'
+    $health.nextRepairAt = 0; Write-HealthState $health
+    $result = Invoke-HealthOperation 'Auto'
+    $health = Read-HealthState
+    Assert-True ($result.notify -and $health.failedRepairCount -eq 3 -and $health.criticalNotified -and $script:repairCalls -eq 3) 'Third failed repair triggers a single persistent critical alert'
+    $result = Invoke-HealthOperation 'Auto'
+    Assert-True (-not $result.notify -and $script:repairCalls -eq 3) 'No duplicate critical alert during cooldown'
+    $health.nextRepairAt = 0; Write-HealthState $health
+    $result = Invoke-HealthOperation 'Auto'
+    $health = Read-HealthState
+    Assert-True (-not $result.notify -and $health.criticalNotified -and $script:repairCalls -eq 4) 'No duplicate critical alert after subsequent failed repair'
     $health.nextRepairAt = 0; Write-HealthState $health
     $script:repairWorks = $true
     $result = Invoke-HealthOperation 'Auto'
     $health = Read-HealthState
-    Assert-True ($result.ok -and $result.notify -and $health.successfulRecoveries -eq 1 -and $health.repairAttempts -eq 3) 'Verified recovery increments statistics and notifies'
-    Assert-True ($health.nextRepairAt -eq 0 -and $health.failedRepairCount -eq 0) 'Healthy route clears backoff'
+    Assert-True ($result.ok -and -not $result.notify -and $health.successfulRecoveries -eq 1 -and $health.repairAttempts -eq 5) 'Verified recovery increments statistics silently'
+    Assert-True ($health.nextRepairAt -eq 0 -and $health.failedRepairCount -eq 0 -and -not $health.criticalNotified) 'Healthy route clears backoff and allows future critical alerts'
     $result = Invoke-HealthOperation 'Auto'
-    Assert-True (-not $result.notify -and $script:repairCalls -eq 3) 'Healthy repeat is quiet and does not repair'
+    Assert-True (-not $result.notify -and $script:repairCalls -eq 5) 'Healthy repeat is quiet and does not repair'
     [IO.File]::WriteAllText($autoPath,'{"enabled":false}',$utf8)
     $script:probeLocal = $false
     $result = Invoke-HealthOperation 'Auto'
-    Assert-True ($script:repairCalls -eq 3 -and -not $result.diagnostic) 'Disabled automatic repair performs no checks'
+    Assert-True ($script:repairCalls -eq 5 -and -not $result.diagnostic) 'Disabled automatic repair performs no checks'
     $result = Invoke-HealthOperation 'Recover'
-    Assert-True ($result.ok -and $script:repairCalls -eq 4) 'Manual repair remains available with autowork disabled'
+    Assert-True ($result.ok -and $script:repairCalls -eq 6 -and -not $result.notify) 'Manual repair remains available and quiet with autowork disabled'
     Assert-True ((Read-HealthState).successfulRecoveries -eq 2) 'Manual recovery of an outage is recorded'
+    [IO.File]::WriteAllText($autoPath,'{"enabled":true}',$utf8)
+    $script:repairWorks = $false; $script:probeLocal = $false
+    for ($i=1; $i -le 3; $i++) {
+        $health = Read-HealthState; $health.nextRepairAt=0; Write-HealthState $health
+        $result = Invoke-HealthOperation 'Auto'
+        Assert-True ($result.notify -eq ($i -eq 3)) "New outage alert policy, attempt $i"
+    }
 
     # Compile the actual C# WinForms renderer and exercise its type construction.
     $source = Get-Content -LiteralPath 'proxy-recovery-tray.ps1' -Raw -Encoding UTF8
