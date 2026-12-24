@@ -278,6 +278,7 @@ try {
             $output=$process.StandardOutput.ReadToEndAsync();$errors=$process.StandardError.ReadToEndAsync()
             if(-not $process.WaitForExit(20000)){ $process.Kill();throw 'MCP protocol test timed out' }
             $responses=@($output.Result -split '\r?\n' | Where-Object {$_} | ForEach-Object {$_|ConvertFrom-Json})
+            Write-Host ('MCP test: exit='+$process.ExitCode+' responses='+$responses.Count+' handshake='+$responses[0].result.protocolVersion+' tools='+@($responses[1].result.tools).Count+' denied='+$responses[2].result.isError+' rpcErrors='+(@($responses | ForEach-Object {$_.error.code}) -join ','))
             Assert-True ($responses.Count -eq 3 -and $responses[0].result.protocolVersion -eq '2025-11-25' -and @($responses[1].result.tools).Count -eq 3 -and $responses[2].result.isError) 'MCP stdio handshake and tool list work; repair without confirmation is denied'
         }finally{$process.Dispose()}
     }finally{$env:GEMINI_PROXY_FIX_MCP_KEY=$oldEnv}

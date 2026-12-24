@@ -746,8 +746,9 @@ function Install-McpAdapter {
     $mcpSource = @'
 # Gemini Proxy Fix local stdio MCP adapter. No listening socket, no external installation.
 $ErrorActionPreference='Stop'
-[Console]::InputEncoding=[Text.UTF8Encoding]::new($false)
-[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
+$reader=[IO.StreamReader]::new([Console]::OpenStandardInput(),[Text.UTF8Encoding]::new($false))
+$writer=[IO.StreamWriter]::new([Console]::OpenStandardOutput(),[Text.UTF8Encoding]::new($false))
+$writer.AutoFlush=$true
 $root=Join-Path $env:LOCALAPPDATA 'AGUnlocker'
 $scriptPath=Join-Path $root 'proxy-recovery-tray.ps1'
 $mcpPath=Join-Path $root 'gemini-mcp.json'
@@ -804,9 +805,9 @@ function Invoke-McpTool([string]$mode) {
 function Send-Rpc($id,$result,$errorValue=$null) {
     $response=@{jsonrpc='2.0';id=$id}
     if($null -ne $errorValue){$response.error=$errorValue}else{$response.result=$result}
-    [Console]::WriteLine(($response | ConvertTo-Json -Depth 12 -Compress))
+    $writer.WriteLine(($response | ConvertTo-Json -Depth 12 -Compress))
 }
-while ($null -ne ($line=[Console]::ReadLine())) {
+while ($null -ne ($line=$reader.ReadLine())) {
     $requestId=$null
     try {
         if ($line.Length -gt 1048576) {Send-Rpc $null $null @{code=-32600;message='Request too large'};continue}
