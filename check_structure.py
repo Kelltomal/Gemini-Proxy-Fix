@@ -200,4 +200,7 @@ class TrayContract(unittest.TestCase):
         self.assertIn('Refresh-AutoCheckbox',lang)
         self.assertIn('$script:languageItem.DropDown.ShowCheckMargin = $false',self.s)
         self.assertIn('$script:languageItem.DropDown.ShowImageMargin = $false',self.s)
+    def test_auto_checkbox_is_centered_on_text_rectangle(self):
+        self.assertIn('text.Top + (text.Height - size) / 2f',self.s)
+        self.assertNotIn('(menuItem.Height - size) / 2f',self.s)
 if __name__ == '__main__': unittest.main()

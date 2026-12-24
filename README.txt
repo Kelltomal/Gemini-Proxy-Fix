@@ -45,7 +45,7 @@ does not show a balloon every minute. Uncheck to stop future checks.
 An in-progress repair finishes normally. No repeating scheduled task.
 HTTP 401 confirms API reachability without confirming account sign-in.
 The utility does not replace a VPN and supports local HTTP/mixed proxies only.
-27 static structure checks passed. Windows runtime tests of automatic
+28 static structure checks passed. Windows runtime tests of automatic
 repair, installer, language controls and update cycle are still required.
 
 РУССКИЙ: распакуй архив, запусти Install.cmd. Настрой язык через Language /

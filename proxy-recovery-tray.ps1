@@ -8,7 +8,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $appName = 'Gemini Proxy Fix'
-$appVersion = '1.8.5'
+$appVersion = '1.8.6'
 $githubConfigPath = Join-Path (Join-Path $env:LOCALAPPDATA 'AGUnlocker') 'proxy-recovery-tray.github.json'
 $appTooltip = 'Gemini Proxy Fix | HTTP proxy + AI Unlocker'
 if ($env:OS -ne 'Windows_NT') { throw 'Windows is required.' }
@@ -1833,7 +1833,7 @@ public sealed class GeminiMenuRenderer : ToolStripProfessionalRenderer {
             int size = Math.Max(12, Math.Min((int)Math.Round(14f * scale), menuItem.Height - 8));
             int gap = Math.Max(6, (int)Math.Round(8f * scale));
             int offset = size + gap;
-            RectangleF box = new RectangleF(text.Left + 1, (menuItem.Height - size) / 2f, size, size);
+            RectangleF box = new RectangleF(text.Left + 1, text.Top + (text.Height - size) / 2f, size, size);
             DrawAutoCheckbox(e.Graphics, box, menuItem.Checked);
             // Keep the text origin exactly the same for both states, and use the reserved width.
             e.TextRectangle = new Rectangle(text.X + offset, text.Y,
