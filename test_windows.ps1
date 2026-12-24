@@ -18,7 +18,10 @@ $ast = Get-Ast 'proxy-recovery-tray.ps1'
 Assert-True $true 'Both PowerShell scripts parse cleanly'
 $names = @('Tr','Normalize-LocalProxy','New-Result','New-Diagnostic','Invoke-CheckOnly',
     'New-HealthState','Read-HealthState','Write-HealthState','Get-RepairDelaySeconds','Update-HealthState',
-    'Invoke-RepairAndVerify','Invoke-AutoRecovery','Invoke-HealthOperation','Read-AutoRecoveryEnabled')
+    'Invoke-RepairAndVerify','Invoke-AutoRecovery','Invoke-HealthOperation','Read-AutoRecoveryEnabled',
+    'New-ProxyProfiles','Read-ProxyProfiles','Read-ProxySelection','Save-ProxyProfile','Save-ProxySelection',
+    'New-HistorySample','Write-HistorySample','Read-HistorySamples','Get-HistoryBuckets','Update-NetworkCheck',
+    'Get-HistoryReason','Format-HealthTime','Add-HistoryBar','Update-HistoryView')
 foreach ($name in $names) {
     $definition = @($ast.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name}, $true))
     Assert-True ($definition.Count -eq 1) "Found production function $name"
@@ -31,6 +34,8 @@ $root = Join-Path ([IO.Path]::GetTempPath()) ('GeminiProxyFix-tests-' + [Guid]::
 [void](New-Item -ItemType Directory -Path $root)
 $healthPath = Join-Path $root 'health.json'
 $autoPath = Join-Path $root 'auto.json'
+$configPath = Join-Path $root 'proxy.json'
+$historyPath = Join-Path $root 'history'
 $utf8 = New-Object System.Text.UTF8Encoding($false)
 $upstream = '127.0.0.1:3067'
 $localProxy = 'http://127.0.0.1:53129'
@@ -117,6 +122,54 @@ try {
         Assert-True ($result.notify -eq ($i -eq 3)) "New outage alert policy, attempt $i"
     }
 
+    # The default preserves the existing non-explicit Karing setting.
+    Read-ProxySelection
+    Assert-True ($script:proxyProfiles.active -eq 'karing' -and -not $script:explicitUpstream -and -not $script:proxyProfiles.profiles.hoss) 'Clean installation leaves unknown Hoss port unset'
+    [IO.File]::WriteAllText($configPath,'{"upstream":"127.0.0.1:4321"}',$utf8)
+    Read-ProxySelection
+    Assert-True ($script:proxyProfiles.active -eq 'custom' -and $upstream -eq '127.0.0.1:4321' -and $script:explicitUpstream) 'Legacy custom proxy selection migrates unchanged'
+    [void](Save-ProxyProfile 'hoss' '8080')
+    [void](Save-ProxyProfile 'karing' '3068')
+    $profiles = Read-ProxyProfiles
+    Assert-True ($profiles.active -eq 'karing' -and $profiles.upstream -eq '127.0.0.1:3068' -and $profiles.profiles.hoss -eq '127.0.0.1:8080' -and $profiles.profiles.custom -eq '127.0.0.1:4321') 'Profile switching preserves the other saved endpoints'
+    $rejected = $false
+    try { [void](Save-ProxyProfile 'hoss' '53129') } catch { $rejected = $true }
+    Assert-True ($rejected -and (Read-ProxyProfiles).active -eq 'karing') 'Invalid reserved port does not change the active profile'
+    [void](Save-ProxyProfile 'hoss' $profiles.profiles.hoss)
+    Assert-True ((Read-ProxyProfiles).upstream -eq '127.0.0.1:8080') 'Switching to saved Hoss persists its address'
+    $decision = Update-NetworkCheck 0 100 $true $false $false
+    Assert-True (-not $decision.run -and $decision.due -eq 0) 'Network change never schedules auto work while disabled'
+    $decision = Update-NetworkCheck 0 100 $true $true $false
+    Assert-True (-not $decision.run -and $decision.due -eq 105) 'Network event is debounced'
+    $decision = Update-NetworkCheck $decision.due 104 $true $true $false
+    Assert-True ($decision.due -eq 109 -and -not $decision.run) 'Repeated event extends debounce'
+    $decision = Update-NetworkCheck $decision.due 110 $false $true $true
+    Assert-True ($decision.due -eq 109 -and -not $decision.run) 'Pending event waits for running worker or updater'
+    $decision = Update-NetworkCheck $decision.due 111 $false $true $false
+    Assert-True ($decision.run -and $decision.due -eq 0) 'Coalesced check runs once when idle'
+    $decision = Update-NetworkCheck 0 112 $false $true $false
+    Assert-True (-not $decision.run) 'No duplicate event check'
+    $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    $samples = @(Read-HistorySamples $now 24)
+    Assert-True ($samples.Count -gt 5 -and @($samples | Where-Object {$_.repaired -and $_.state -ne 'healthy' -and $_.final -eq 'healthy'}).Count -gt 0) 'History records the original reason even after successful recovery'
+    $fixture = @(
+        [pscustomobject]@{at=$now-10;state='healthy';ms=100},
+        [pscustomobject]@{at=$now-20;state='api';ms=$null},
+        [pscustomobject]@{at=$now-30;state='healthy';ms=200},
+        [pscustomobject]@{at=$now-25*3600;state='healthy';ms=350},
+        [pscustomobject]@{at=$now-8*86400;state='healthy';ms=400}
+    )
+    $buckets = @(Get-HistoryBuckets $fixture $now 24)
+    Assert-True ($buckets.Count -eq 24 -and $buckets[-1].total -eq 3 -and $buckets[-1].availability -eq 66.7 -and $buckets[-1].latency -eq 150) '24-hour view uses actual sample success and latency'
+    Assert-True ($null -eq $buckets[0].availability -and $null -eq $buckets[0].latency) 'Missing samples are not counted as outages or zero latency'
+    $week = @(Get-HistoryBuckets $fixture $now 168)
+    Assert-True ($week.Count -eq 28 -and ($week | Measure-Object total -Sum).Sum -eq 4) 'Seven-day history excludes old samples'
+    $oldDate = [DateTimeOffset]::FromUnixTimeSeconds($now-10*86400).UtcDateTime.ToString('yyyy-MM-dd')
+    $oldPath = Join-Path $historyPath ($oldDate+'.jsonl')
+    [IO.File]::WriteAllText($oldPath,'{}',$utf8)
+    Write-HistorySample $result $now
+    Assert-True (-not (Test-Path -LiteralPath $oldPath)) 'Daily history outside the retention window is pruned'
+
     # Compile the actual C# WinForms renderer and exercise its type construction.
     $source = Get-Content -LiteralPath 'proxy-recovery-tray.ps1' -Raw -Encoding UTF8
     $match = [regex]::Match($source, '(?s)\$rendererSource = @''\r?\n(.*?)\r?\n''@')
@@ -126,5 +179,25 @@ try {
     Add-Type -ReferencedAssemblies 'System.Windows.Forms.dll','System.Drawing.dll' -TypeDefinition $match.Groups[1].Value
     $renderer = [GeminiMenuRenderer]::new((New-Object GeminiMenuColors))
     Assert-True ($null -ne $renderer) 'Custom WinForms renderer compiles and constructs'
+    $networkMatch = [regex]::Match($source, '(?s)\$networkSource = @''\r?\n(.*?)\r?\n''@')
+    Assert-True $networkMatch.Success 'Network watcher source found'
+    Add-Type -TypeDefinition $networkMatch.Groups[1].Value
+    Assert-True (-not [GeminiNetworkWatcher]::Consume()) 'Network watcher compiles and starts with no pending signal'
+    $watcherType = [GeminiNetworkWatcher]
+    $addressHandler = $watcherType.GetMethod('Address',[Reflection.BindingFlags]'Static,NonPublic')
+    [void]$addressHandler.Invoke($null,@($null,[EventArgs]::Empty))
+    Assert-True ([GeminiNetworkWatcher]::Consume() -and -not [GeminiNetworkWatcher]::Consume()) 'Actual event callback emits one consumable signal'
+    # Exercise history rendering against native WinForms controls without showing a window.
+    $form = New-Object Windows.Forms.Form
+    $a = New-Object Windows.Forms.Panel; $a.Size = [Drawing.Size]::new(652,80)
+    $l = New-Object Windows.Forms.Panel; $l.Size = [Drawing.Size]::new(652,80)
+    $tooltip = New-Object Windows.Forms.ToolTip
+    $form.Tag = [pscustomobject]@{availability=$a;latency=$l;summary=(New-Object Windows.Forms.Label);scale=(New-Object Windows.Forms.Label);period=(New-Object Windows.Forms.Label);reasonTitle=(New-Object Windows.Forms.Label);reasons=(New-Object Windows.Forms.ListBox);tooltip=$tooltip}
+    try {
+        Update-HistoryView $form 24
+        Assert-True ($a.Controls.Count -ge 24 -and $l.Controls.Count -eq 24 -and $form.Tag.reasons.Items.Count -gt 0) '24-hour native chart renders bars and failure reasons'
+        Update-HistoryView $form 168
+        Assert-True ($a.Controls.Count -ge 28 -and $l.Controls.Count -eq 28) 'Seven-day chart refreshes rather than appending stale bars'
+    } finally { $tooltip.Dispose(); $a.Dispose(); $l.Dispose(); $form.Dispose() }
     Write-Host "Windows checks passed: $checks"
 } finally { Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue }

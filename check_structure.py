@@ -230,4 +230,18 @@ class TrayContract(unittest.TestCase):
         self.assertIn("$script:workerAction -eq 'Auto' -and $res.notify",self.s)
         self.assertIn('[bool]$quiet = $true',self.s)
         self.assertEqual(self.s.count('ShowBalloonTip(4000)'), 1)
+    def test_network_change_checks_are_coalesced_and_opt_in(self):
+        self.assertIn("function Update-NetworkCheck",self.s)
+        self.assertIn("NetworkAddressChanged",self.s)
+        self.assertIn("PowerModeChanged",self.s)
+        self.assertIn("GeminiNetworkWatcher]::Consume()",self.s)
+        self.assertIn("$script:networkTimer.Dispose()",self.s)
+    def test_proxy_profiles_preserve_legacy_selection(self):
+        self.assertIn("function Read-ProxyProfiles",self.s)
+        self.assertIn("function Save-ProxyProfile",self.s)
+        self.assertIn("function Select-ProxyProfile",self.s)
+        self.assertIn("$script:profileItem.DropDownItems",self.s)
+    def test_history_records_checks_and_seven_day_buckets(self):
+        for name in ("function Write-HistorySample", "function Get-HistoryBuckets", "function Show-HistoryWindow", "gemini-proxy-history", "Write-HistorySample $result"):
+            self.assertIn(name,self.s)
 if __name__ == '__main__': unittest.main()

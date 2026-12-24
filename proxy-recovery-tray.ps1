@@ -8,7 +8,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $appName = 'Gemini Proxy Fix'
-$appVersion = '1.9.1'
+$appVersion = '1.9.2'
 $githubConfigPath = Join-Path (Join-Path $env:LOCALAPPDATA 'AGUnlocker') 'proxy-recovery-tray.github.json'
 $appTooltip = 'Gemini Proxy Fix | HTTP proxy + AI Unlocker'
 if ($env:OS -ne 'Windows_NT') { throw 'Windows is required.' }
@@ -18,6 +18,7 @@ $launcherPath = Join-Path $root 'gemini-proxy-fix-launcher.exe'
 $configPath = Join-Path $root 'proxy-recovery-tray.config.json'
 $autoPath = Join-Path $root 'gemini-auto-recovery.json'
 $healthPath = Join-Path $root 'gemini-proxy-health.json'
+$historyPath = Join-Path $root 'gemini-proxy-history'
 $taskName = 'AG Unlocker DNS'
 $trayTaskName = 'AG Unlocker Proxy Recovery Tray'
 $upstream = '127.0.0.1:3067'
@@ -66,27 +67,59 @@ function Normalize-LocalProxy([string]$value) {
     }
     return ('127.0.0.1:' + $port)
 }
+function New-ProxyProfiles {
+    return [pscustomobject]@{ schema=2; active='karing'; upstream='127.0.0.1:3067'; profiles=[pscustomobject]@{karing='127.0.0.1:3067'; hoss=''; custom=''} }
+}
+function Read-ProxyProfiles {
+    $profiles = New-ProxyProfiles
+    if (-not (Test-Path -LiteralPath $configPath)) { return $profiles }
+    $saved = Get-Content -LiteralPath $configPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    $selected = Normalize-LocalProxy ([string]$saved.upstream)
+    if ($saved.schema -eq 2) {
+        if ($saved.active -notin @('karing','hoss','custom')) { throw 'Invalid profile' }
+        foreach ($id in @('karing','hoss','custom')) {
+            if ($saved.profiles.$id) { $profiles.profiles.$id = Normalize-LocalProxy ([string]$saved.profiles.$id) }
+            else { $profiles.profiles.$id = '' }
+        }
+        $activeId = [string]$saved.active
+        if ($profiles.profiles.$activeId -ne $selected) { throw 'Invalid selected profile' }
+        $profiles.active = [string]$saved.active
+    } elseif ($selected -ne $profiles.upstream) {
+        $profiles.active = 'custom'
+        $profiles.profiles.custom = $selected
+    }
+    $profiles.upstream = $selected
+    return $profiles
+}
 function Read-ProxySelection {
     $script:configError = ''
     $script:explicitUpstream = $false
     $script:upstream = '127.0.0.1:3067'
+    $script:proxyProfiles = New-ProxyProfiles
     if (Test-Path -LiteralPath $configPath) {
         try {
-            $config = Get-Content -LiteralPath $configPath -Raw -Encoding UTF8 | ConvertFrom-Json
-            $script:upstream = Normalize-LocalProxy ([string]$config.upstream)
+            $script:proxyProfiles = Read-ProxyProfiles
+            $script:upstream = $script:proxyProfiles.upstream
             $script:explicitUpstream = $true
         } catch { $script:configError = (Tr 'Не удалось прочитать настройку HTTP-прокси. Сохрани корректный адрес в меню.' 'Cannot read the HTTP proxy setting. Save a valid address in the menu.') }
     }
 }
-function Save-ProxySelection([string]$value) {
+function Save-ProxyProfile([ValidateSet('karing','hoss','custom')][string]$id,[string]$value) {
     $selected = Normalize-LocalProxy $value
+    try { $profiles = Read-ProxyProfiles } catch { $profiles = New-ProxyProfiles }
+    $profiles.profiles.$id = $selected
+    $profiles.active = $id
+    $profiles.upstream = $selected
     $tmp = $configPath + '.tmp'
-    [IO.File]::WriteAllText($tmp, (@{upstream=$selected} | ConvertTo-Json -Compress), $utf8)
+    [IO.File]::WriteAllText($tmp, ($profiles | ConvertTo-Json -Depth 4 -Compress), $utf8)
     if (Test-Path -LiteralPath $configPath) {
         [IO.File]::Replace($tmp, $configPath, ($configPath + '.previous'))
     } else { [IO.File]::Move($tmp,$configPath) }
     Read-ProxySelection
     return $selected
+}
+function Save-ProxySelection([string]$value) {
+    return (Save-ProxyProfile $script:proxyProfiles.active $value)
 }
 
 function Read-AutoRecoveryEnabled {
@@ -307,6 +340,72 @@ function Invoke-AutoRecovery($health) {
     }
     return (Invoke-RepairAndVerify $result)
 }
+function New-HistorySample($result,[long]$now) {
+    $initial = if ($result.beforeState) { [string]$result.beforeState } else { [string]$result.diagnostic.state }
+    $final = [string]$result.diagnostic.state
+    $ms = if ($result.diagnostic.googleOk -and $null -ne $result.diagnostic.googleMs) { [int]$result.diagnostic.googleMs } else { $null }
+    return [pscustomobject]@{ at=$now; state=$initial; final=$final; ms=$ms; repaired=[bool]$result.repairSucceeded }
+}
+function Write-HistorySample($result,[long]$now) {
+    if (-not $result.diagnostic) { return }
+    [void][IO.Directory]::CreateDirectory($historyPath)
+    $day = [DateTimeOffset]::FromUnixTimeSeconds($now).UtcDateTime
+    $file = Join-Path $historyPath ($day.ToString('yyyy-MM-dd') + '.jsonl')
+    if (-not (Test-Path -LiteralPath $file) -or (Get-Item -LiteralPath $file).Length -lt 2097152) {
+        $line = (New-HistorySample $result $now | ConvertTo-Json -Compress) + [Environment]::NewLine
+        [IO.File]::AppendAllText($file,$line,$utf8)
+    }
+    $oldest = $day.Date.AddDays(-7).ToString('yyyy-MM-dd')
+    foreach ($old in @(Get-ChildItem -LiteralPath $historyPath -File -Filter '*.jsonl' -ErrorAction SilentlyContinue)) {
+        if ($old.BaseName -match '^\d{4}-\d{2}-\d{2}$' -and [string]::CompareOrdinal($old.BaseName,$oldest) -lt 0) {
+            Remove-Item -LiteralPath $old.FullName -ErrorAction SilentlyContinue
+        }
+    }
+}
+function Read-HistorySamples([long]$now,[int]$hours) {
+    $cutoff = $now - $hours * 3600
+    if (-not (Test-Path -LiteralPath $historyPath)) { return }
+    $firstDay = [DateTimeOffset]::FromUnixTimeSeconds($cutoff).UtcDateTime.ToString('yyyy-MM-dd')
+    $lastDay = [DateTimeOffset]::FromUnixTimeSeconds($now).UtcDateTime.ToString('yyyy-MM-dd')
+    foreach ($file in @(Get-ChildItem -LiteralPath $historyPath -File -Filter '*.jsonl' -ErrorAction SilentlyContinue | Sort-Object Name)) {
+        if ($file.BaseName -notmatch '^\d{4}-\d{2}-\d{2}$' -or [string]::CompareOrdinal($file.BaseName,$firstDay) -lt 0 -or [string]::CompareOrdinal($file.BaseName,$lastDay) -gt 0 -or $file.Length -gt 2100000) { continue }
+        try {
+            $stream = [IO.File]::Open($file.FullName,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::ReadWrite)
+            $reader = [IO.StreamReader]::new($stream,$utf8)
+            try {
+                while ($null -ne ($line = $reader.ReadLine())) {
+                    try {
+                        $sample = $line | ConvertFrom-Json
+                        if ($sample.at -ge $cutoff -and $sample.at -le $now -and $sample.state -in @('healthy','upstream','service','api','mismatch','config','unknown')) { $sample }
+                    } catch {}
+                }
+            } finally { $reader.Dispose() }
+        } catch {}
+    }
+}
+function Get-HistoryBuckets($samples,[long]$now,[ValidateSet('24','168')][int]$hours) {
+    $width = if ($hours -eq 24) { 3600 } else { 21600 }
+    $count = $hours * 3600 / $width
+    $start = $now - $hours * 3600
+    $buckets = @()
+    for ($i=0; $i -lt $count; $i++) {
+        $buckets += [pscustomobject]@{at=($start+$i*$width); total=0; healthy=0; latencyCount=0; latencySum=[long]0; availability=$null; latency=$null}
+    }
+    foreach ($sample in $samples) {
+        if ($sample.at -lt $start -or $sample.at -gt $now) { continue }
+        $index = [int][Math]::Min($count-1,[Math]::Floor(($sample.at-$start)/$width))
+        $b = $buckets[$index]
+        if ($sample.state -eq 'unknown') { continue }
+        $b.total++
+        if ($sample.state -eq 'healthy') { $b.healthy++ }
+        if ($null -ne $sample.ms -and $sample.ms -ge 0 -and $sample.ms -le 60000) { $b.latencySum += [long]$sample.ms; $b.latencyCount++ }
+    }
+    foreach ($b in $buckets) {
+        if ($b.total) { $b.availability = [Math]::Round(100.0*$b.healthy/$b.total,1) }
+        if ($b.latencyCount) { $b.latency = [Math]::Round($b.latencySum/$b.latencyCount) }
+        $b
+    }
+}
 function Invoke-HealthOperation([string]$action) {
     $health = Read-HealthState
     if ($health.lastDiagnostic -and $health.lastDiagnostic.upstreamAddress -ne $upstream) {
@@ -316,12 +415,16 @@ function Invoke-HealthOperation([string]$action) {
     elseif ($action -eq 'Auto') { $result = Invoke-AutoRecovery $health }
     else { $result = Invoke-RepairAndVerify (Invoke-CheckOnly) }
     if ($result.diagnostic) {
-        Update-HealthState $health $result ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds()) ($action -eq 'Auto')
+        $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+        Update-HealthState $health $result $now ($action -eq 'Auto')
         try { Write-HealthState $health }
         catch { try { Write-RecoveryLog ('Could not save health statistics: ' + $_.Exception.Message) } catch {} }
+        try { Write-HistorySample $result $now }
+        catch { try { Write-RecoveryLog ('Could not save history: ' + $_.Exception.GetType().Name) } catch {} }
     }
     return $result
 }
+
 function Invoke-Recovery {
     # The same guarded recovery procedure is used by manual and opted-in automatic repair.
     if ($script:configError) { return (New-Result $false $script:configError) }
@@ -2087,6 +2190,48 @@ function Set-TrayBusy([bool]$busy) {
     $script:languageItem.Enabled = -not $busy
     $script:proxyInput.Enabled = -not $busy
     $script:saveProxyItem.Enabled = -not $busy
+    $script:profileItem.Enabled = -not $busy
+}
+function Update-NetworkCheck([long]$pending,[long]$now,[bool]$changed,[bool]$enabled,[bool]$busy) {
+    if (-not $enabled) { return [pscustomobject]@{due=0; run=$false} }
+    if ($changed) { $pending = $now + 5 }
+    if ($pending -gt 0 -and $pending -le $now -and -not $busy) { return [pscustomobject]@{due=0; run=$true} }
+    return [pscustomobject]@{due=$pending; run=$false}
+}
+function Initialize-NetworkWatcher {
+    $networkSource = @'
+using System;
+using System.Net.NetworkInformation;
+using System.Threading;
+using Microsoft.Win32;
+public static class GeminiNetworkWatcher {
+    private static int pending;
+    private static bool started;
+    private static void Address(object sender, EventArgs e) { Interlocked.Exchange(ref pending, 1); }
+    private static void Availability(object sender, NetworkAvailabilityEventArgs e) { Interlocked.Exchange(ref pending, 1); }
+    private static void Power(object sender, PowerModeChangedEventArgs e) {
+        if (e.Mode == PowerModes.Resume) Interlocked.Exchange(ref pending, 1);
+    }
+    public static void Start() {
+        if (started) return;
+        started = true;
+        try { NetworkChange.NetworkAddressChanged += Address; } catch {}
+        try { NetworkChange.NetworkAvailabilityChanged += Availability; } catch {}
+        try { SystemEvents.PowerModeChanged += Power; } catch {}
+    }
+    public static bool Consume() { return Interlocked.Exchange(ref pending, 0) != 0; }
+    public static void Stop() {
+        if (!started) return;
+        started = false;
+        try { NetworkChange.NetworkAddressChanged -= Address; } catch {}
+        try { NetworkChange.NetworkAvailabilityChanged -= Availability; } catch {}
+        try { SystemEvents.PowerModeChanged -= Power; } catch {}
+        Interlocked.Exchange(ref pending, 0);
+    }
+}
+'@
+    if (-not ('GeminiNetworkWatcher' -as [type])) { Add-Type -TypeDefinition $networkSource }
+    [GeminiNetworkWatcher]::Start()
 }
 function Start-TrayAction([string]$action) {
     if ($null -ne $script:worker) { return }
@@ -2114,10 +2259,37 @@ function Start-TrayAction([string]$action) {
     }
 }
 
+function Refresh-ProxyProfiles {
+    $script:profileItem.Text = (Tr 'Профиль прокси: ' 'Proxy profile: ') + $(switch ($script:proxyProfiles.active) { 'karing' {'Karing'} 'hoss' {'Hoss'} default {Tr 'Свой' 'Custom'} })
+    foreach ($item in $script:profileItem.DropDownItems) {
+        $id = [string]$item.Tag
+        $name = switch ($id) { 'karing' {'Karing'} 'hoss' {'Hoss'} default {Tr 'Свой' 'Custom'} }
+        $address = $script:proxyProfiles.profiles.$id
+        $item.Text = $(if ($id -eq $script:proxyProfiles.active) {'●  '} else {'○  '}) + $name + '  ·  ' + $(if ($address) {$address} else {Tr 'Настроить…' 'Configure…'})
+    }
+    $script:proxyInput.Text = $upstream
+}
+function Select-ProxyProfile([string]$id) {
+    if ($null -ne $script:worker -or $null -ne $script:updateWorker) { return }
+    try {
+        $address = $script:proxyProfiles.profiles.$id
+        if (-not $address) {
+            Add-Type -AssemblyName Microsoft.VisualBasic
+            $address = [Microsoft.VisualBasic.Interaction]::InputBox((Tr 'Укажи локальный HTTP/mixed-прокси этого клиента (порт из настроек приложения).' 'Enter this client''s local HTTP/mixed proxy (port from its settings).'), 'Gemini Proxy Fix', '127.0.0.1:')
+            if (-not $address) { return }
+        }
+        [void](Save-ProxyProfile $id $address)
+        Refresh-ProxyProfiles
+        Refresh-HealthSummary
+        Set-TrayStatus (Tr 'Профиль выбран' 'Profile selected') 'idle' ((Tr 'Выбран ' 'Selected ') + $upstream + (Tr '; восстанови прокси для применения.' '; restore proxy to apply.'))
+        $script:tray.Icon = $script:iconIdle
+    } catch { Show-TrayResult $_.Exception.Message $false }
+}
 function Save-ProxyFromMenu {
     try {
         $selected = Save-ProxySelection ([string]$script:proxyInput.Text)
-        $script:proxyInput.Text = $selected
+        Refresh-ProxyProfiles
+        Refresh-HealthSummary
         Set-TrayStatus (Tr 'Прокси сохранён' 'Proxy saved') 'idle' ((Tr 'Выбран ' 'Selected ') + $selected + (Tr '; Нажми «Восстановить прокси» для применения.' '; Select Restore proxy to apply it.'))
         $script:tray.Icon = $script:iconIdle
         # Saving settings is a routine action; the menu status is sufficient.
@@ -2205,7 +2377,7 @@ function Show-HelpWindow {
     [void](New-HelpLabel $form (Tr '●  Ожидание' '●  Ready') 26 504 176 25 10 $true $blue)
     [void](New-HelpLabel $form (Tr '●  Успех' '●  Success') 211 504 168 25 10 $true ([Drawing.Color]::FromArgb(73,228,164)))
     [void](New-HelpLabel $form (Tr '●  Нужна проверка' '●  Attention required') 392 504 205 25 10 $true ([Drawing.Color]::FromArgb(255,195,81)))
-    [void](New-HelpLabel $form (Tr 'Автозапуск при входе в Windows. Автопроверка и восстановление — по желанию.' 'Starts at Windows sign-in. Optional automatic checks and repair.') 24 548 444 27 9 $false $muted)
+    [void](New-HelpLabel $form (Tr 'Автозапуск при входе в Windows. Автопроверка — по желанию, также при смене сети.' 'Starts at Windows sign-in. Optional checks and repair, also after network changes.') 24 548 444 27 9 $false $muted)
     $upstreamLink = New-HelpButton $form (Tr 'AI Unlocker — GitHub' 'AI Unlocker — GitHub') 24 581 444 34
     $upstreamLink.Add_Click({ Start-Process 'https://github.com/confeden/Antigravity' })
     $close = New-HelpButton $form (Tr 'Закрыть' 'Close') 480 581 116 34
@@ -2213,9 +2385,9 @@ function Show-HelpWindow {
     $form.AcceptButton = $close
     $form.CancelButton = $close
     $karingTitles = @((Tr 'Подключись в Karing' 'Connect Karing'), (Tr 'Найди HTTP-порт' 'Find the HTTP port'), (Tr 'Сохрани адрес в меню Fix' 'Save the address in the Fix menu'))
-    $karingBodies = @((Tr 'Запусти клиент и включи VPN. Убедись, что локальный HTTP или mixed-прокси активен.' 'Open Karing, connect to the VPN, and make sure its local HTTP or mixed proxy is enabled.'), (Tr 'В твоей конфигурации Karing это 3067. Если порт изменён, используй фактическое значение из настроек.' 'This utility defaults to port 3067. Use the actual HTTP or mixed proxy port from the Karing settings.'), (Tr 'Впиши 127.0.0.1:3067 (или свой порт) в поле HTTP-прокси и нажми «Сохранить прокси».' 'Enter 127.0.0.1:3067 (or your port) in the HTTP proxy field and select Save proxy.'))
+    $karingBodies = @((Tr 'Запусти клиент и включи VPN. Убедись, что локальный HTTP или mixed-прокси активен.' 'Open Karing, connect to the VPN, and make sure its local HTTP or mixed proxy is enabled.'), (Tr 'В твоей конфигурации Karing это 3067. Если порт изменён, используй фактическое значение из настроек.' 'This utility defaults to port 3067. Use the actual HTTP or mixed proxy port from the Karing settings.'), (Tr 'Выбери профиль Karing, укажи 127.0.0.1:3067 (или свой порт) и нажми «Сохранить прокси».' 'Select the Karing profile, enter 127.0.0.1:3067 (or your port), and select Save proxy.'))
     $hossTitles = @((Tr 'Подключись в Hoss' 'Connect Hoss'), (Tr 'Уточни фактический порт' 'Find the actual port'), (Tr 'Сохрани адрес в меню Fix' 'Save the address in the Fix menu'))
-    $hossBodies = @((Tr 'Запусти Hoss и включи VPN. Найди настройки локального HTTP/mixed-прокси.' 'Open Hoss, connect to the VPN, and locate its local HTTP or mixed proxy settings.'), (Tr 'Номер порта зависит от Hoss. SOCKS-only или TUN без локального HTTP-прокси не подойдёт.' 'The port depends on the Hoss configuration. SOCKS-only or TUN mode without a local HTTP proxy is not supported.'), (Tr 'Впиши 127.0.0.1:порт Hoss в поле HTTP-прокси и нажми «Сохранить прокси».' 'Enter 127.0.0.1:<Hoss port> in the HTTP proxy field and select Save proxy.'))
+    $hossBodies = @((Tr 'Запусти Hoss и включи VPN. Найди настройки локального HTTP/mixed-прокси.' 'Open Hoss, connect to the VPN, and locate its local HTTP or mixed proxy settings.'), (Tr 'Номер порта зависит от Hoss. SOCKS-only или TUN без локального HTTP-прокси не подойдёт.' 'The port depends on the Hoss configuration. SOCKS-only or TUN mode without a local HTTP proxy is not supported.'), (Tr 'Выбери профиль Hoss, укажи его HTTP/mixed-порт и нажми «Сохранить прокси».' 'Select the Hoss profile, enter its actual HTTP/mixed port, and select Save proxy.'))
     $setClient = {
         param([string]$client)
         $active = [Drawing.Color]::FromArgb(48,112,210)
@@ -2262,7 +2434,7 @@ function Format-ProbeDetails([int]$code, $ms) {
 }
 function Refresh-HealthSummary {
     $health = Read-HealthState
-    if ($health.lastCheckAt -gt 0) {
+    if ($health.lastCheckAt -gt 0 -and $health.lastDiagnostic.upstreamAddress -eq $upstream) {
         $script:lastCheckLabel.Text = (Tr 'Проверка: ' 'Last check: ') + (Format-HealthTime $health.lastCheckAt $true)
         if ($health.lastDiagnostic.googleOk -and $null -ne $health.lastDiagnostic.googleMs) {
             $script:lastCheckLabel.Text += ('  ·  ' + $health.lastDiagnostic.googleMs + ' ms')
@@ -2346,6 +2518,127 @@ function Show-DiagnosticsWindow {
     $close.DialogResult = [Windows.Forms.DialogResult]::OK
     $form.AcceptButton = $close; $form.CancelButton = $close
     try { [void]$form.ShowDialog() } finally { $form.Dispose() }
+}
+
+function Get-HistoryReason([string]$state) {
+    switch ($state) {
+        'upstream' { Tr 'VPN-прокси недоступен' 'Upstream unavailable' }
+        'service' { Tr 'AI Unlocker недоступен' 'AI Unlocker unavailable' }
+        'api' { Tr 'Gemini API недоступен' 'Gemini API unavailable' }
+        'mismatch' { Tr 'Другой маршрут' 'Route mismatch' }
+        'config' { Tr 'Настройки прокси' 'Proxy configuration' }
+        'healthy' { Tr 'Доступно' 'Reachable' }
+        default { Tr 'Не определено' 'Unknown' }
+    }
+}
+function Add-HistoryBar($panel,$tooltip,[int]$x,[int]$width,[int]$height,[Drawing.Color]$color,[string]$detail) {
+    $bar = New-Object Windows.Forms.Panel
+    $bar.Location = [Drawing.Point]::new($x,($panel.Height-$height))
+    $bar.Size = [Drawing.Size]::new($width,[Math]::Max(2,$height))
+    $bar.BackColor = $color
+    $panel.Controls.Add($bar)
+    $tooltip.SetToolTip($bar,$detail)
+}
+function Update-HistoryView($form,[int]$hours) {
+    $view = $form.Tag
+    $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    $samples = @(Read-HistorySamples $now $hours)
+    $buckets = @(Get-HistoryBuckets $samples $now $hours)
+    foreach ($panel in @($view.availability,$view.latency)) {
+        foreach ($control in @($panel.Controls)) { $view.tooltip.SetToolTip($control,''); $control.Dispose() }
+        $panel.Controls.Clear()
+    }
+    $green = [Drawing.Color]::FromArgb(73,228,164)
+    $blue = [Drawing.Color]::FromArgb(111,178,255)
+    $red = [Drawing.Color]::FromArgb(247,112,108)
+    $gray = [Drawing.Color]::FromArgb(70,85,105)
+    $maxMs = [double]100
+    foreach ($b in $buckets) { if ($b.latency -gt $maxMs) { $maxMs = [double]$b.latency } }
+    $maxMs = [Math]::Ceiling($maxMs/100)*100
+    $step = [int][Math]::Floor($view.availability.Width/$buckets.Count)
+    $width = [Math]::Max(4,$step-3)
+    $total = 0; $healthy = 0
+    for ($i=0;$i -lt $buckets.Count;$i++) {
+        $b = $buckets[$i]
+        $x = $i*$step
+        $label = Format-HealthTime $b.at
+        $total += $b.total; $healthy += $b.healthy
+        if ($b.total) {
+            $detail = "$label  |  $($b.availability)%  ($($b.healthy)/$($b.total))"
+            Add-HistoryBar $view.availability $view.tooltip $x $width $view.availability.Height $red $detail
+            if ($b.healthy) {
+                $h = [int][Math]::Max(2,[Math]::Round($view.availability.Height*$b.availability/100))
+                Add-HistoryBar $view.availability $view.tooltip $x $width $h $green $detail
+                $view.availability.Controls[$view.availability.Controls.Count-1].BringToFront()
+            }
+        } else { Add-HistoryBar $view.availability $view.tooltip $x $width 3 $gray (Tr "Нет измерений: $label" "No samples: $label") }
+        if ($null -ne $b.latency) {
+            $h = [int][Math]::Max(2,[Math]::Round($view.latency.Height*$b.latency/$maxMs))
+            Add-HistoryBar $view.latency $view.tooltip $x $width $h $blue "$label  |  $($b.latency) ms"
+        } else { Add-HistoryBar $view.latency $view.tooltip $x $width 3 $gray (Tr "Нет измерений: $label" "No samples: $label") }
+    }
+    $view.summary.Text = if ($total) { (Tr 'Успешных проверок: ' 'Successful checks: ') + ('{0:0.0}% · {1}/{2}' -f (100.0*$healthy/$total),$healthy,$total) } else { Tr 'Нет данных за выбранный период. История собирается с версии 1.9.2.' 'No samples for this period. History starts in version 1.9.2.' }
+    $view.scale.Text = (Tr 'Задержка успешных запросов · шкала 0–' 'Successful HTTP latency · scale 0–') + $maxMs + ' ms'
+    $view.period.Text = (Format-HealthTime ($now-$hours*3600)) + '   →   ' + (Format-HealthTime $now)
+    $view.reasons.Items.Clear()
+    $failures = @($samples | Where-Object {$_.state -ne 'healthy'} | Sort-Object at -Descending)
+    foreach ($f in @($failures | Select-Object -First 60)) {
+        $line = (Format-HealthTime $f.at) + '  ·  ' + (Get-HistoryReason $f.state)
+        if ($f.repaired) { $line += (Tr ' → восстановлено' ' → repaired') }
+        elseif ($f.final -ne $f.state) { $line += ' → ' + (Get-HistoryReason $f.final) }
+        [void]$view.reasons.Items.Add($line)
+    }
+    if (-not $failures.Count) { [void]$view.reasons.Items.Add((Tr 'Сбои не зафиксированы.' 'No recorded failures.')) }
+    $view.reasonTitle.Text = (Tr 'Неуспешные проверки: ' 'Failed checks: ') + $failures.Count + (Tr ' · последние 60' ' · latest 60')
+}
+function Show-HistoryWindow {
+    $form = New-Object Windows.Forms.Form
+    $form.Text = Tr 'Gemini Proxy Fix | История стабильности' 'Gemini Proxy Fix | Stability history'
+    $form.Icon = $script:iconIdle
+    $form.ClientSize = [Drawing.Size]::new(700,600)
+    $form.StartPosition = [Windows.Forms.FormStartPosition]::CenterScreen
+    $form.FormBorderStyle = [Windows.Forms.FormBorderStyle]::FixedDialog
+    $form.AutoScaleMode = [Windows.Forms.AutoScaleMode]::Dpi
+    $form.MaximizeBox = $false; $form.MinimizeBox = $false
+    $form.ShowInTaskbar = $false; $form.AutoScroll = $true
+    $form.BackColor = [Drawing.Color]::FromArgb(14,21,32)
+    $ink = [Drawing.Color]::FromArgb(235,240,248)
+    $muted = [Drawing.Color]::FromArgb(168,183,204)
+    $form.ForeColor = $ink
+    [void](New-HelpLabel $form (Tr 'История стабильности' 'Stability history') 24 18 450 36 18 $true $ink)
+    $dayButton = New-HelpButton $form (Tr '24 часа' '24 hours') 456 20 102 32
+    $weekButton = New-HelpButton $form (Tr '7 дней' '7 days') 566 20 110 32
+    $summary = New-HelpLabel $form '' 24 64 652 30 11 $true $ink
+    $period = New-HelpLabel $form '' 24 96 652 24 10 $false $muted
+    [void](New-HelpLabel $form (Tr 'Доступность по проверкам · зелёный / красный / нет данных' 'Availability by samples · green / red / no data') 24 124 652 24 10 $true $muted)
+    $availability = New-Object Windows.Forms.Panel
+    $availability.Location = [Drawing.Point]::new(24,152)
+    $availability.Size = [Drawing.Size]::new(652,80)
+    $availability.BackColor = [Drawing.Color]::FromArgb(24,34,49)
+    $form.Controls.Add($availability)
+    $scale = New-HelpLabel $form '' 24 246 652 24 10 $true $muted
+    $latency = New-Object Windows.Forms.Panel
+    $latency.Location = [Drawing.Point]::new(24,274)
+    $latency.Size = [Drawing.Size]::new(652,80)
+    $latency.BackColor = $availability.BackColor
+    $form.Controls.Add($latency)
+    $reasonTitle = New-HelpLabel $form '' 24 366 652 24 11 $true $ink
+    $reasons = New-Object Windows.Forms.ListBox
+    $reasons.Location = [Drawing.Point]::new(24,396)
+    $reasons.Size = [Drawing.Size]::new(652,134)
+    $reasons.BackColor = $availability.BackColor; $reasons.ForeColor = $ink
+    $reasons.Font = [Drawing.Font]::new('Segoe UI',10)
+    $form.Controls.Add($reasons)
+    [void](New-HelpLabel $form (Tr 'Данные только на этом ПК. Пробелы — без измерений, не время простоя.' 'Local samples only. Gaps mean no checks, not downtime.') 24 544 510 40 9 $false $muted)
+    $close = New-HelpButton $form (Tr 'Закрыть' 'Close') 566 544 110 34
+    $close.DialogResult = [Windows.Forms.DialogResult]::OK
+    $form.CancelButton = $close
+    $tooltip = New-Object Windows.Forms.ToolTip
+    $form.Tag = [pscustomobject]@{availability=$availability;latency=$latency;summary=$summary;scale=$scale;period=$period;reasons=$reasons;reasonTitle=$reasonTitle;tooltip=$tooltip}
+    $dayButton.Add_Click({param($sender,$e) Update-HistoryView ($sender.FindForm()) 24})
+    $weekButton.Add_Click({param($sender,$e) Update-HistoryView ($sender.FindForm()) 168})
+    try { Update-HistoryView $form 24; [void]$form.ShowDialog() }
+    finally { $tooltip.Dispose(); $form.Dispose() }
 }
 
 function Find-NotepadPlusPlus {
@@ -2505,6 +2798,7 @@ function Refresh-TrayLanguage {
     $script:saveProxyItem.Text = Tr 'Сохранить прокси' 'Save proxy'
     $script:logItem.Text = Tr 'Открыть журнал' 'Open log'
     $script:diagnosticsItem.Text = Tr 'Диагностика и статистика' 'Diagnostics and statistics'
+    $script:historyItem.Text = Tr 'История стабильности' 'Stability history'
     Refresh-HealthSummary
     $script:infoItem.Text = Tr 'ⓘ О программе / инструкция' 'ⓘ About / guide'
     $script:checkUpdatesItem.Text = Tr 'Проверить обновления' 'Check for updates'
@@ -2520,6 +2814,7 @@ function Refresh-TrayLanguage {
     $script:langRuItem.Text = $(if ($script:langRuItem.Checked) { '●  ' } else { '○  ' }) + 'Русский'
     $script:tray.Text = Tr 'Gemini Proxy Fix | HTTP-прокси + AI Unlocker' 'Gemini Proxy Fix | HTTP proxy + AI Unlocker'
     Read-ProxySelection
+    Refresh-ProxyProfiles
     if ($script:configError) { Set-TrayStatus (Tr 'Укажи HTTP-прокси' 'Set the HTTP proxy') 'warning' $script:configError; $script:tray.Icon = $script:iconWarning }
     else { Set-TrayStatus (Tr 'Ожидание команды' 'Ready') 'idle'; $script:tray.Icon = $script:iconIdle }
 }
@@ -2570,6 +2865,19 @@ function Show-Tray {
     $script:autoItem.CheckOnClick = $false
     $script:autoItem.Checked = $script:autoEnabled
     [void]$script:menu.Items.Add((New-Object Windows.Forms.ToolStripSeparator))
+    $script:profileItem = Add-TrayAction (Tr 'Профиль прокси' 'Proxy profile')
+    foreach ($id in @('karing','hoss','custom')) {
+        $item = $script:profileItem.DropDownItems.Add($id)
+        $item.Tag = $id
+        $item.Add_Click({ param($sender,$e) Select-ProxyProfile ([string]$sender.Tag) })
+    }
+    $script:profileItem.DropDown.ShowCheckMargin = $false
+    $script:profileItem.DropDown.ShowImageMargin = $false
+    $script:profileItem.DropDown.Renderer = $script:menu.Renderer
+    if ($script:darkMenu) {
+        $script:profileItem.DropDown.BackColor = $script:menu.BackColor
+        foreach ($item in $script:profileItem.DropDownItems) { $item.ForeColor = $script:menu.ForeColor }
+    }
     $script:proxyLabel = Add-TrayLabel (Tr 'Локальный HTTP-прокси' 'Local HTTP proxy') 9 $true 'secondary'
     $script:proxyInput = New-Object Windows.Forms.ToolStripTextBox
     $script:proxyInput.Text = $upstream
@@ -2584,6 +2892,7 @@ function Show-Tray {
     $script:saveProxyItem = Add-TrayAction (Tr 'Сохранить прокси' 'Save proxy')
     [void]$script:menu.Items.Add((New-Object Windows.Forms.ToolStripSeparator))
     $script:diagnosticsItem = Add-TrayAction (Tr 'Диагностика и статистика' 'Diagnostics and statistics')
+    $script:historyItem = Add-TrayAction (Tr 'История стабильности' 'Stability history')
     $script:logItem = Add-TrayAction (Tr 'Открыть журнал' 'Open log')
     $script:infoItem = Add-TrayAction (Tr 'ⓘ О программе / инструкция' 'ⓘ About / guide')
     $script:checkUpdatesItem = Add-TrayAction (Tr 'Проверить обновления' 'Check for updates')
@@ -2647,10 +2956,30 @@ function Show-Tray {
             Set-TrayBusy $false
         }
     })
+    $script:networkDue = [long]0
+    $script:networkLastTick = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    $script:networkWatching = $false
+    try { Initialize-NetworkWatcher; $script:networkWatching = $true } catch {}
+    $script:networkTimer = New-Object Windows.Forms.Timer
+    $script:networkTimer.Interval = 2000
+    $script:networkTimer.Add_Tick({
+        $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+        $changed = ($now - $script:networkLastTick -gt 15)
+        $script:networkLastTick = $now
+        if ($script:networkWatching -and [GeminiNetworkWatcher]::Consume()) { $changed = $true }
+        $decision = Update-NetworkCheck $script:networkDue $now $changed $script:autoEnabled ($null -ne $script:worker -or $null -ne $script:updateWorker)
+        $script:networkDue = $decision.due
+        if ($decision.run) {
+            $script:autoTimer.Stop(); $script:autoTimer.Start()
+            Start-TrayAction 'Auto'
+        }
+    })
+    $script:networkTimer.Start()
     $script:autoTimer = New-Object Windows.Forms.Timer
     $script:autoTimer.Interval = 60000
     $script:autoTimer.Add_Tick({
         if (-not $script:autoEnabled -or $null -ne $script:worker -or $null -ne $script:updateWorker) { return }
+        $script:networkDue = [long]0
         Start-TrayAction 'Auto'
     })
     $script:autoItem.Add_Click({
@@ -2701,6 +3030,7 @@ function Show-Tray {
     $script:checkItem.Add_Click({ Start-TrayAction 'Check' })
     $script:recoverItem.Add_Click({ Start-TrayAction 'Recover' })
     $script:diagnosticsItem.Add_Click({ $script:menu.Close(); try { Show-DiagnosticsWindow } catch { Show-Message $_.Exception.Message $true } })
+    $script:historyItem.Add_Click({ $script:menu.Close(); try { Show-HistoryWindow } catch { Show-Message $_.Exception.Message $true } })
     $script:logItem.Add_Click({
         $script:menu.Close()
         try { Open-RecoveryLog } catch { Show-Message ((Tr 'Не удалось открыть журнал: ' 'Could not open the log: ') + $_.Exception.Message) $true }
@@ -2719,6 +3049,9 @@ function Show-Tray {
     if ($script:autoEnabled) { $script:autoTimer.Start() }
     try { [Windows.Forms.Application]::Run() }
     finally {
+        $script:networkTimer.Stop()
+        $script:networkTimer.Dispose()
+        if ($script:networkWatching) { [GeminiNetworkWatcher]::Stop() }
         $script:autoTimer.Stop()
         $script:autoTimer.Dispose()
         $script:timer.Stop()

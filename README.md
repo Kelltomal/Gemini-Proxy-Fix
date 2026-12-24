@@ -23,8 +23,10 @@ A lightweight Windows tray companion for **[AI Unlocker](https://github.com/conf
 |---|---|
 | Connection check | Separates the upstream HTTP proxy, AI Unlocker listener, and Google API response. Shows HTTP status and request time. |
 | Restore proxy | Rechecks the upstream before changing AI Unlocker settings; only restarts the DNS task when necessary. |
-| Automatic recovery | Optional one-minute checks. Failed repairs back off for 2, 4, 8, and at most 15 minutes. |
+| Proxy profiles | Save separate Karing, Hoss and custom HTTP/mixed endpoints and switch from the tray. |
+| Automatic recovery | Optional checks every minute, plus after network changes and resume. Failed repairs back off for 2, 4, 8, and at most 15 minutes. |
 | Diagnostics and statistics | Last check, outage episodes, repair attempts, confirmed recoveries, and the next retry. |
+| Stability history | 24-hour and 7-day charts of observed availability and HTTP latency, with failure reasons. |
 | Tray notifications | Routine checks and recoveries are silent. One critical alert per outage after three consecutive unsuccessful repairs. |
 | Log | Opens Notepad++ in monitoring mode if available; falls back to Windows Notepad. |
 | Updates and language | GitHub release checks on startup, SHA-256 verification, and English/Russian UI with automatic language selection. |
@@ -65,18 +67,20 @@ If `AllSigned` or `Restricted` applies, the installer stops. Contact your admini
 ### Karing
 
 1. Connect the VPN in Karing and locate its enabled HTTP/mixed proxy port.
-2. In Fix, enter `127.0.0.1:3067` or your actual HTTP port, then select **Save proxy**.
+2. In Fix, select **Proxy profile → Karing**, enter `127.0.0.1:3067` or your actual HTTP port, then select **Save proxy**.
 3. Launch AI Unlocker. Select **Check connection**, then **Restore proxy** if needed.
 
 ### Hoss
 
-Use the same steps, but enter Hoss's actual local HTTP/mixed proxy address and port. The port depends on your configuration. Do not select a SOCKS-only port. The built-in **About / guide** explains both clients.
+Use the same steps, but select **Proxy profile → Hoss** and enter its actual local HTTP/mixed proxy address and port. The port depends on your configuration. Do not select a SOCKS-only port. The built-in **About / guide** explains both clients. Select **Custom** for other clients. Profiles retain their addresses separately; choosing a profile selects the local endpoint, not a VPN server. Restore proxy applies the selection through the existing guarded recovery (or enable automatic mode). Existing saved addresses are preserved.
 
 ## Automatic mode and diagnostics
 
-Check **Auto-check and repair (1 min)** in the tray menu. This is off by default and persists across launches. Every minute, the app checks all available stages; when the upstream is healthy but the local route fails, it attempts recovery. A stopped service or unreachable upstream is not restarted by automatic repair. Failed attempts are spaced 2 → 4 → 8 → 15 minutes apart while checks continue every minute. Healthy checks clear the backoff. Manual repair remains available.
+Check **Auto-check and repair (1 min)** in the tray menu. This is off by default and persists across launches. Every minute, and shortly after Windows detects a network change or resumes from sleep, the app checks all available stages; when the upstream is healthy but the local route fails, it attempts recovery. A stopped service or unreachable upstream is not restarted by automatic repair. Failed attempts are spaced 2 → 4 → 8 → 15 minutes apart while checks continue every minute. Healthy checks clear the backoff. Manual repair remains available.
 
 Open **Diagnostics and statistics** for a snapshot of the latest check. The three stage indicators are independent. “ms” measures total HTTP request time, not ICMP ping. Outages count transitions to an unhealthy connection rather than repeated checks; a confirmed recovery is counted only if an unhealthy route is successfully repaired and passes a follow-up check.
+
+Open **Stability history** for 24 hourly or 28 six-hour buckets (24 hours or 7 days). Green shows successful checks, red shows failures, gray means no samples. Hover over bars for values; the failure list records the original cause even when an automatic repair succeeds. Availability is the share of measured successful checks, not continuous uptime. Latency is the average of successful Gemini HTTP measurements; periods without checks are not treated as outages. History starts in 1.9.2 and is retained locally for a rolling week.
 
 Routine results remain visible in the tray and diagnostics; notifications are silent except for one critical warning after three failed automatic repairs while the external proxy is available. A healthy check resets the warning. Automatic checks do not overlap a running repair or update check. Uncheck the option to stop new automatic actions; a repair already underway finishes normally. Local statistics and preferences remain on your PC.
 

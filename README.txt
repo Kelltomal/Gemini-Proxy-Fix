@@ -1,4 +1,4 @@
-﻿Gemini Proxy Fix 1.9.1 — Windows 11 / Windows PowerShell 5.1
+﻿Gemini Proxy Fix 1.9.2 — Windows 11 / Windows PowerShell 5.1
 
 DOWNLOAD / DOCUMENTATION
 https://github.com/Kelltomal/Gemini-Proxy-Fix
@@ -7,7 +7,7 @@ AI Unlocker: https://github.com/confeden/Antigravity
 INSTALL
 1. Download the release ZIP, extract it, and run Install.cmd.
 2. Connect Karing, Hoss, or another client with local HTTP/mixed proxy.
-3. Start AI Unlocker, open the tray menu and save the actual address.
+3. Start AI Unlocker, select Karing, Hoss or Custom under Proxy profile, and save the actual address.
 4. Select Check connection, then Restore proxy if needed.
 
 POWERSHELL SIGNATURE ERROR
@@ -21,11 +21,13 @@ Restricted require administrator-approved installation. No policy changes.
 
 AUTO CHECKS AND DIAGNOSTICS
 Auto-check and repair (1 min) is off by default. When enabled it checks the
-route every minute; failed repairs wait 2, 4, 8, up to 15 minutes. It never
+route every minute and after network changes/resume; failed repairs wait 2, 4, 8, up to 15 minutes. It never
 repairs an unreachable upstream or stopped DNS service. Uncheck to stop
 new automatic checks. Manual repair is always available.
 Diagnostics and statistics shows stage indicators, HTTP status, latency,
 outage episodes, repair attempts, verified recoveries and retry time.
+Stability history shows measured availability, latency and failure reasons
+for 24 hours or 7 days. History is local; gaps mean no samples.
 HTTP 401 confirms reachability, not sign-in. ms is HTTP request duration.
 Routine checks and recoveries are silent. One critical alert per outage
 after three failed automatic repairs, with upstream reachable. Diagnostics
