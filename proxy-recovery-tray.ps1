@@ -8,7 +8,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $appName = 'Gemini Proxy Fix'
-$appVersion = '1.8.6'
+$appVersion = '1.9.0'
 $githubConfigPath = Join-Path (Join-Path $env:LOCALAPPDATA 'AGUnlocker') 'proxy-recovery-tray.github.json'
 $appTooltip = 'Gemini Proxy Fix | HTTP proxy + AI Unlocker'
 if ($env:OS -ne 'Windows_NT') { throw 'Windows is required.' }
@@ -17,6 +17,7 @@ $installedScript = Join-Path $root 'proxy-recovery-tray.ps1'
 $launcherPath = Join-Path $root 'gemini-proxy-fix-launcher.exe'
 $configPath = Join-Path $root 'proxy-recovery-tray.config.json'
 $autoPath = Join-Path $root 'gemini-auto-recovery.json'
+$healthPath = Join-Path $root 'gemini-proxy-health.json'
 $taskName = 'AG Unlocker DNS'
 $trayTaskName = 'AG Unlocker Proxy Recovery Tray'
 $upstream = '127.0.0.1:3067'
@@ -118,46 +119,197 @@ function Write-RecoveryLog([string]$message) {
     }
     Add-Content -LiteralPath $log -Value ('{0:yyyy-MM-dd HH:mm:ss} {1}' -f (Get-Date), $message) -Encoding UTF8
 }
-function Test-Proxy([string]$proxy) {
-    $code = & curl.exe -s --proxy $proxy --connect-timeout 4 --max-time 8 -o NUL -w '%{http_code}' -X POST -H 'Content-Type: application/json' --data '{}' $endpoint
-    return ($LASTEXITCODE -eq 0 -and $code -eq '401')
+function Get-ProxyProbe([string]$proxy) {
+    # Never use the response body or credentials. Force the specified localhost proxy.
+    $raw = & curl.exe -s --proxy $proxy --noproxy 'no-proxy.invalid' --connect-timeout 4 --max-time 8 -o NUL -w '%{http_code}|%{time_total}' -X POST -H 'Content-Type: application/json' --data '{}' $endpoint
+    $exitCode = $LASTEXITCODE
+    $status = 0; $millis = $null
+    if ([string]$raw -match '^(\d{3})\|(\d+(?:\.\d+)?)$') {
+        $status = [int]$Matches[1]
+        if ($exitCode -eq 0 -and $status -gt 0) {
+            $millis = [int][Math]::Round([double]::Parse($Matches[2], [Globalization.CultureInfo]::InvariantCulture) * 1000)
+        }
+    }
+    return [pscustomobject]@{ ok = ($exitCode -eq 0 -and $status -eq 401); code = $status; ms = $millis }
 }
+function Test-Proxy([string]$proxy) { return (Get-ProxyProbe $proxy).ok }
 function Test-Port([int]$port) {
     $listener = Get-NetTCPConnection -State Listen -LocalAddress '127.0.0.1' -LocalPort $port -ErrorAction SilentlyContinue
     return [bool]($listener | Where-Object { (Get-Process -Id $_.OwningProcess -ErrorAction SilentlyContinue).ProcessName -eq 'ag_dns' })
 }
-function New-Result([bool]$ok, [string]$message, [bool]$repairEligible = $false) {
-    return [pscustomobject]@{ ok = $ok; message = $message; repairEligible = $repairEligible }
+function Test-UpstreamListener([int]$port) {
+    return [bool](Get-NetTCPConnection -State Listen -LocalPort $port -ErrorAction SilentlyContinue |
+        Where-Object { $_.LocalAddress -in @('127.0.0.1','0.0.0.0','::','::1') })
+}
+function Get-DnsTaskState {
+    try { return [string](Get-ScheduledTask -TaskName $taskName -ErrorAction Stop).State }
+    catch { return 'Missing' }
+}
+function New-Result([bool]$ok, [string]$message, [bool]$repairEligible = $false, $diagnostic = $null) {
+    return [pscustomobject]@{ ok = $ok; message = $message; repairEligible = $repairEligible; diagnostic = $diagnostic
+        repairAttempted = $false; repairSucceeded = $false; beforeState = ''; notify = $false }
+}
+function New-Diagnostic {
+    return [pscustomobject]@{ checkedAt = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds(); upstreamAddress = $upstream
+        upstreamListener = $false; upstreamOk = $false; upstreamCode = 0; upstreamMs = $null
+        serviceState = 'Unknown'; agListener = $false; googleOk = $false; googleCode = 0; googleMs = $null
+        configurationMatches = $null; state = 'unknown' }
 }
 function Invoke-CheckOnly {
-    if ($script:configError) { return (New-Result $false $script:configError) }
-    $upstreamOK = Test-Proxy ('http://' + $upstream)
-    $local = (Test-Port 53129) -and (Test-Proxy $localProxy)
-    $k = if ($upstreamOK) { 'OK' } else { (Tr 'нет связи' 'unreachable') }
-    $l = if ($local) { 'OK' } else { (Tr 'нет связи' 'unreachable') }
+    $diag = New-Diagnostic
+    if ($script:configError) { $diag.state = 'config'; return (New-Result $false $script:configError $false $diag) }
+    $diag.upstreamListener = Test-UpstreamListener ([int]($upstream.Split(':')[-1]))
+    $external = Get-ProxyProbe ('http://' + $upstream)
+    $diag.upstreamOk = $external.ok; $diag.upstreamCode = $external.code; $diag.upstreamMs = $external.ms
+    $diag.serviceState = Get-DnsTaskState
+    $diag.agListener = Test-Port 53129
+    if ($diag.agListener) {
+        $internal = Get-ProxyProbe $localProxy
+        $diag.googleOk = $internal.ok; $diag.googleCode = $internal.code; $diag.googleMs = $internal.ms
+    }
+    $upstreamOK = $diag.upstreamOk
+    $local = $diag.agListener -and $diag.googleOk
     if ($script:explicitUpstream -and $upstreamOK -and $local) {
         try {
             $current = Get-Content -LiteralPath (Join-Path $root 'settings.json') -Raw -Encoding UTF8 | ConvertFrom-Json
             $configured = Normalize-LocalProxy ([string]$current.own_proxy)
             $upstreamFile = Join-Path $root 'upstream.txt'
-            if ($configured -ne $upstream -or -not $current.own_proxy_enabled -or -not (Test-Path -LiteralPath $upstreamFile) -or
-                (Get-Content -LiteralPath $upstreamFile -Raw).Trim() -ne $upstream) {
-                return (New-Result $false (Tr 'Выбранный HTTP-прокси доступен, но адрес AI Unlocker отличается. Нажми «Восстановить прокси».' 'The selected HTTP proxy is reachable, but AI Unlocker uses a different address. Select Restore proxy.') $true)
-            }
-        } catch { return (New-Result $false (Tr 'HTTP-прокси доступен, но настройка AI Unlocker не подтверждена. Нажми «Восстановить прокси».' 'The HTTP proxy is reachable, but the AI Unlocker configuration could not be verified. Select Restore proxy.') $true) }
+            $diag.configurationMatches = ($configured -eq $upstream -and $current.own_proxy_enabled -and
+                (Test-Path -LiteralPath $upstreamFile) -and (Get-Content -LiteralPath $upstreamFile -Raw).Trim() -eq $upstream)
+        } catch { $diag.configurationMatches = $false }
+        if (-not $diag.configurationMatches) {
+            $diag.state = 'mismatch'
+            return (New-Result $false (Tr 'AI Unlocker использует другой маршрут или настройки не подтверждены.' 'AI Unlocker is using a different route or its configuration could not be verified.') ($diag.serviceState -eq 'Running') $diag)
+        }
     }
-    return (New-Result ($upstreamOK -and $local) (Tr "HTTP-прокси ${upstream}: $k; AG Unlocker 53129: $l" "HTTP proxy ${upstream}: $k; AG Unlocker 53129: $l") ($upstreamOK -and -not $local))
+    if (-not $upstreamOK) {
+        $diag.state = 'upstream'
+        $message = Tr 'Внешний HTTP-прокси недоступен. Настройки не изменены.' 'The upstream HTTP proxy is unreachable. Settings were not changed.'
+    } elseif (-not $diag.agListener) {
+        $diag.state = 'service'
+        $message = if ($diag.serviceState -eq 'Running') { Tr 'Служба AI Unlocker запущена, но порт 53129 не слушает.' 'AI Unlocker service is running, but port 53129 is not listening.' } else { Tr 'AI Unlocker не запущен или порт 53129 недоступен.' 'AI Unlocker is stopped or port 53129 is unavailable.' }
+    } elseif (-not $local) {
+        $diag.state = 'api'
+        $message = Tr 'AI Unlocker слушает порт, но Google API не отвечает ожидаемым HTTP 401.' 'AI Unlocker is listening, but the Google API did not return the expected HTTP 401.'
+    } else {
+        $diag.state = 'healthy'
+        $message = (Tr 'Маршрут доступен; Google HTTP 401, ' 'Route reachable; Google HTTP 401, ') + $diag.googleMs + ' ms.'
+    }
+    return (New-Result ($upstreamOK -and $local) $message ($upstreamOK -and -not $local -and $diag.serviceState -eq 'Running') $diag)
 }
-function Invoke-AutoRecovery {
-    if (-not (Read-AutoRecoveryEnabled)) {
-        return (New-Result $true (Tr 'Автопроверка отключена.' 'Automatic checks disabled.'))
+function New-HealthState {
+    return [pscustomobject]@{ schema = 1; checks = [long]0; outages = [long]0; repairAttempts = [long]0
+        successfulRecoveries = [long]0; failedRepairCount = [int]0; lastState = 'unknown'
+        lastCheckAt = [long]0; lastFailureAt = [long]0; lastRecoveryAt = [long]0; nextRepairAt = [long]0
+        lastDiagnostic = $null }
+}
+function Read-HealthState {
+    $health = New-HealthState
+    try {
+        if (Test-Path -LiteralPath $healthPath) {
+            $saved = Get-Content -LiteralPath $healthPath -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($saved.schema -eq 1) {
+                foreach ($key in @('checks','outages','repairAttempts','successfulRecoveries','lastCheckAt','lastFailureAt','lastRecoveryAt','nextRepairAt')) {
+                    $health.$key = [Math]::Max([long]0,[long]$saved.$key)
+                }
+                $health.failedRepairCount = [int][Math]::Min(4,[Math]::Max(0,[int]$saved.failedRepairCount))
+                if ($saved.lastState -in @('unknown','healthy','config','upstream','service','api','mismatch')) { $health.lastState = [string]$saved.lastState }
+                $health.lastDiagnostic = $saved.lastDiagnostic
+            }
+        }
+    } catch { return (New-HealthState) }
+    return $health
+}
+function Write-HealthState($health) {
+    $tmp = $healthPath + '.tmp'
+    [IO.File]::WriteAllText($tmp, ($health | ConvertTo-Json -Depth 8 -Compress), $utf8)
+    if (Test-Path -LiteralPath $healthPath) { [IO.File]::Replace($tmp,$healthPath,($healthPath+'.previous')) }
+    else { [IO.File]::Move($tmp,$healthPath) }
+}
+function Get-RepairDelaySeconds([int]$failedCount) {
+    return [int][Math]::Min(900, (60 * [Math]::Pow(2,[Math]::Max(1,[Math]::Min(4,$failedCount)))))
+}
+function Update-HealthState($health, $result, [long]$now) {
+    if (-not $result.diagnostic) { return }
+    $state = [string]$result.diagnostic.state
+    $previous = [string]$health.lastState
+    $first = if ($result.beforeState) { [string]$result.beforeState } else { $state }
+    $knownFailure = $previous -notin @('unknown','healthy')
+    $initialFailure = $first -notin @('unknown','healthy')
+    $finalFailure = $state -notin @('unknown','healthy')
+    $health.checks++
+    if ((-not $knownFailure -and ($initialFailure -or $finalFailure)) -or ($first -eq 'healthy' -and $finalFailure -and $knownFailure)) {
+        $health.outages++
+        $health.lastFailureAt = $now
     }
+    if ($result.repairAttempted) {
+        $health.repairAttempts++
+        if ($result.repairSucceeded -and $initialFailure -and $state -eq 'healthy') {
+            $health.successfulRecoveries++
+            $health.lastRecoveryAt = $now
+        }
+        if (-not $result.repairSucceeded -and $state -ne 'healthy') {
+            $health.failedRepairCount = [Math]::Min(4, ($health.failedRepairCount + 1))
+            $health.nextRepairAt = $now + (Get-RepairDelaySeconds $health.failedRepairCount)
+        }
+    }
+    if ($state -eq 'healthy') { $health.failedRepairCount = 0; $health.nextRepairAt = [long]0 }
+    $result.notify = (($previous -ne $state -and ($previous -ne 'unknown' -or $state -ne 'healthy')) -or
+        ($result.repairSucceeded -and $initialFailure -and $state -eq 'healthy'))
+    $health.lastCheckAt = $now
+    $health.lastState = $state
+    $health.lastDiagnostic = $result.diagnostic
+}
+function Invoke-RepairAndVerify($before) {
+    try { $repair = Invoke-Recovery }
+    catch { $repair = New-Result $false ((Tr 'Ошибка восстановления: ' 'Repair error: ') + $_.Exception.Message) }
+    try { $after = Invoke-CheckOnly }
+    catch {
+        $unknown = New-Diagnostic
+        $after = New-Result $false ((Tr 'Не удалось повторить проверку: ' 'Could not verify the repair: ') + $_.Exception.Message) $false $unknown
+    }
+    $after.repairAttempted = $true
+    $after.beforeState = [string]$before.diagnostic.state
+    $after.repairSucceeded = ($repair.ok -and $after.ok)
+    if ($after.repairSucceeded) { $after.message = $repair.message }
+    elseif (-not $repair.ok -and -not $after.ok) { $after.message = $repair.message }
+    return $after
+}
+function Invoke-AutoRecovery($health) {
+    if (-not (Read-AutoRecoveryEnabled)) { return (New-Result $true (Tr 'Автопроверка отключена.' 'Automatic checks disabled.')) }
     $result = Invoke-CheckOnly
-    # A healthy route or unreachable upstream must not trigger a restart.
+    # Never repair a healthy connection, missing upstream or stopped DNS service.
     if ($result.ok -or -not $result.repairEligible) { return $result }
-    # Re-read opt-in before beginning any changes (the checkbox may have been cleared).
+    $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    if ($health.nextRepairAt -gt $now) {
+        $when = [DateTimeOffset]::FromUnixTimeSeconds($health.nextRepairAt).LocalDateTime.ToString('HH:mm')
+        $result.message += (Tr ' Следующая попытка после ' ' Next repair after ') + $when + '.'
+        return $result
+    }
     if (-not (Read-AutoRecoveryEnabled)) { return $result }
-    return (Invoke-Recovery)
+    $health.nextRepairAt = $now + (Get-RepairDelaySeconds ($health.failedRepairCount + 1))
+    $health.lastDiagnostic = $result.diagnostic
+    try { Write-HealthState $health }
+    catch {
+        $result.message += (Tr ' Автовосстановление отложено: не удалось сохранить интервал повтора.' ' Auto repair postponed: could not save the retry interval.')
+        return $result
+    }
+    return (Invoke-RepairAndVerify $result)
+}
+function Invoke-HealthOperation([string]$action) {
+    $health = Read-HealthState
+    if ($health.lastDiagnostic -and $health.lastDiagnostic.upstreamAddress -ne $upstream) {
+        $health.failedRepairCount = 0; $health.nextRepairAt = [long]0
+    }
+    if ($action -eq 'Check') { $result = Invoke-CheckOnly }
+    elseif ($action -eq 'Auto') { $result = Invoke-AutoRecovery $health }
+    else { $result = Invoke-RepairAndVerify (Invoke-CheckOnly) }
+    if ($result.diagnostic) {
+        Update-HealthState $health $result ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())
+        try { Write-HealthState $health }
+        catch { try { Write-RecoveryLog ('Could not save health statistics: ' + $_.Exception.Message) } catch {} }
+    }
+    return $result
 }
 function Invoke-Recovery {
     # The same guarded recovery procedure is used by manual and opted-in automatic repair.
@@ -392,9 +544,7 @@ function Invoke-Worker([string]$action) {
         if (-not $acquired) {
             $result = New-Result $false (Tr 'Уже выполняется другая операция.' 'Another operation is already running.')
         } else {
-            if ($action -eq 'Check') { $result = Invoke-CheckOnly }
-            elseif ($action -eq 'Auto') { $result = Invoke-AutoRecovery }
-            else { $result = Invoke-Recovery }
+            $result = Invoke-HealthOperation $action
             # Check mode changes no settings, but records the connection result.
             Write-RecoveryLog ($action + ': ' + $result.message)
         }
@@ -405,7 +555,7 @@ function Invoke-Worker([string]$action) {
         if ($acquired) { $mutex.ReleaseMutex() }
         $mutex.Dispose()
     }
-    if ($ResultFile) { [IO.File]::WriteAllText($ResultFile, ($result | ConvertTo-Json -Compress), $utf8) }
+    if ($ResultFile) { [IO.File]::WriteAllText($ResultFile, ($result | ConvertTo-Json -Depth 8 -Compress), $utf8) }
     else { Write-Output $result.message }
     if (-not $result.ok) { exit 1 }
     exit 0
@@ -2088,6 +2238,108 @@ function Show-HelpWindow {
 }
 
 
+function Format-HealthTime([long]$timestamp, [bool]$short = $false) {
+    if ($timestamp -le 0) { return '—' }
+    try {
+        $date = [DateTimeOffset]::FromUnixTimeSeconds($timestamp).LocalDateTime
+        if ($short) { return $date.ToString('HH:mm:ss') }
+        return $date.ToString('dd.MM.yyyy HH:mm')
+    } catch { return '—' }
+}
+function Format-ProbeDetails([int]$code, $ms) {
+    if ($code -le 0) { return (Tr 'Нет ответа HTTP' 'No HTTP response') }
+    $text = 'HTTP ' + $code
+    if ($null -ne $ms) { $text += ('  ·  ' + $ms + ' ms') }
+    return $text
+}
+function Refresh-HealthSummary {
+    $health = Read-HealthState
+    if ($health.lastCheckAt -gt 0) {
+        $script:lastCheckLabel.Text = (Tr 'Проверка: ' 'Last check: ') + (Format-HealthTime $health.lastCheckAt $true)
+        if ($health.lastDiagnostic.googleOk -and $null -ne $health.lastDiagnostic.googleMs) {
+            $script:lastCheckLabel.Text += ('  ·  ' + $health.lastDiagnostic.googleMs + ' ms')
+        }
+        $script:lastCheckLabel.Visible = $true
+    } else { $script:lastCheckLabel.Visible = $false }
+}
+function Add-DiagnosticCard($form,[int]$y,[string]$title,[string]$detail,[string]$status,[string]$kind) {
+    $panel = New-Object Windows.Forms.Panel
+    $panel.Location = [Drawing.Point]::new(24,$y)
+    $panel.Size = [Drawing.Size]::new(572,73)
+    $panel.BackColor = [Drawing.Color]::FromArgb(24,34,49)
+    $form.Controls.Add($panel)
+    $ink = [Drawing.Color]::FromArgb(235,240,248)
+    $muted = [Drawing.Color]::FromArgb(168,183,204)
+    $color = switch ($kind) {
+        'ok' { [Drawing.Color]::FromArgb(73,228,164) }
+        'warning' { [Drawing.Color]::FromArgb(255,195,81) }
+        default { $muted }
+    }
+    [void](New-HelpLabel $panel $title 16 9 388 24 11 $true $ink)
+    [void](New-HelpLabel $panel ('●  ' + $status) 414 10 142 24 10 $true $color)
+    [void](New-HelpLabel $panel $detail 16 34 540 34 10 $false $muted)
+}
+function Show-DiagnosticsWindow {
+    $health = Read-HealthState
+    $d = $health.lastDiagnostic
+    $ink = [Drawing.Color]::FromArgb(235,240,248)
+    $muted = [Drawing.Color]::FromArgb(168,183,204)
+    $form = New-Object Windows.Forms.Form
+    $form.Text = (Tr 'Gemini Proxy Fix | Диагностика' 'Gemini Proxy Fix | Diagnostics')
+    $form.Icon = $script:iconIdle
+    $form.ClientSize = [Drawing.Size]::new(620,560)
+    $form.StartPosition = [Windows.Forms.FormStartPosition]::CenterScreen
+    $form.FormBorderStyle = [Windows.Forms.FormBorderStyle]::FixedDialog
+    $form.AutoScaleMode = [Windows.Forms.AutoScaleMode]::Dpi
+    $form.MaximizeBox = $false; $form.MinimizeBox = $false
+    $form.ShowInTaskbar = $false; $form.AutoScroll = $true
+    $form.BackColor = [Drawing.Color]::FromArgb(14,21,32)
+    $form.ForeColor = $ink
+    [void](New-HelpLabel $form (Tr 'Диагностика и статистика' 'Diagnostics and statistics') 24 18 568 32 18 $true $ink)
+    [void](New-HelpLabel $form ((Tr 'Снимок последней проверки: ' 'Latest check snapshot: ') + (Format-HealthTime $health.lastCheckAt)) 24 53 572 23 10 $false $muted)
+    $notChecked = Tr 'Не проверено' 'Not checked'
+    $okText = Tr 'Доступен' 'Reachable'
+    $badText = Tr 'Нет связи' 'Unreachable'
+    if ($d -and $d.state -ne 'config') {
+        $externalDetail = $d.upstreamAddress + '  ·  ' + (Format-ProbeDetails $d.upstreamCode $d.upstreamMs)
+        $externalDetail += if ($d.upstreamListener) { (Tr '  ·  порт слушает' '  ·  listening') } else { '' }
+        Add-DiagnosticCard $form 83 (Tr 'Внешний HTTP-прокси (VPN)' 'Upstream HTTP proxy (VPN)') $externalDetail $(if ($d.upstreamOk) {$okText}else{$badText}) $(if ($d.upstreamOk){'ok'}else{'warning'})
+        $service = switch ($d.serviceState) {
+            'Running' { Tr 'служба запущена' 'service running' }
+            'Ready' { Tr 'служба остановлена' 'service stopped' }
+            'Missing' { Tr 'служба не найдена' 'service not found' }
+            default { [string]$d.serviceState }
+        }
+        $agDetail = $service + (Tr '  ·  порт 53129: ' '  ·  port 53129: ') + $(if ($d.agListener) { Tr 'слушает' 'listening' } else { Tr 'не слушает' 'not listening' })
+        if ($null -ne $d.configurationMatches -and -not $d.configurationMatches) { $agDetail += (Tr '  ·  другой маршрут' '  ·  route mismatch') }
+        $agOk = $d.agListener -and ($d.configurationMatches -ne $false)
+        Add-DiagnosticCard $form 163 'AI Unlocker DNS' $agDetail $(if ($agOk){Tr 'Готов' 'Ready'}else{Tr 'Проверить' 'Attention'}) $(if ($agOk){'ok'}else{'warning'})
+        $apiDetail = if ($d.agListener) { Format-ProbeDetails $d.googleCode $d.googleMs } else { Tr 'Проверка пропущена: нет локального слушателя.' 'Skipped: no local listener.' }
+        Add-DiagnosticCard $form 243 'Google Gemini API' $apiDetail $(if ($d.googleOk){$okText}elseif($d.agListener){$badText}else{$notChecked}) $(if($d.googleOk){'ok'}elseif($d.agListener){'warning'}else{'idle'})
+    } else {
+        Add-DiagnosticCard $form 83 (Tr 'Внешний HTTP-прокси (VPN)' 'Upstream HTTP proxy (VPN)') $upstream $notChecked 'idle'
+        Add-DiagnosticCard $form 163 'AI Unlocker DNS' '127.0.0.1:53129' $notChecked 'idle'
+        Add-DiagnosticCard $form 243 'Google Gemini API' (Tr 'Сначала проверь соединение.' 'Check the connection first.') $notChecked 'idle'
+    }
+    [void](New-HelpLabel $form (Tr 'Статистика на этом ПК' 'Statistics on this PC') 24 332 572 28 12 $true $ink)
+    [void](New-HelpLabel $form ((Tr 'Проверок: ' 'Checks: ') + $health.checks) 24 366 278 26 11 $true $ink)
+    [void](New-HelpLabel $form ((Tr 'Сбоев: ' 'Outages: ') + $health.outages) 312 366 284 26 11 $true $ink)
+    [void](New-HelpLabel $form ((Tr 'Попыток восстановления: ' 'Repair attempts: ') + $health.repairAttempts) 24 396 278 25 10 $false $muted)
+    [void](New-HelpLabel $form ((Tr 'Сбоев устранено: ' 'Outages repaired: ') + $health.successfulRecoveries) 312 396 284 25 10 $false $muted)
+    [void](New-HelpLabel $form ((Tr 'Последний сбой: ' 'Last outage: ') + (Format-HealthTime $health.lastFailureAt)) 24 426 572 24 10 $false $muted)
+    [void](New-HelpLabel $form ((Tr 'Последнее восстановление: ' 'Last repair: ') + (Format-HealthTime $health.lastRecoveryAt)) 24 450 572 24 10 $false $muted)
+    $retry = if ($script:autoEnabled -and $health.nextRepairAt -gt [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()) {
+        (Tr 'Следующая попытка не ранее: ' 'Next repair no earlier than: ') + (Format-HealthTime $health.nextRepairAt)
+    } elseif ($script:autoEnabled) { Tr 'Автопроверка каждую минуту; восстановление по необходимости.' 'Automatic checks every minute; repairs when needed.' }
+    else { Tr 'Автопроверка выключена.' 'Automatic checks are off.' }
+    [void](New-HelpLabel $form $retry 24 477 572 38 10 $false $muted)
+    [void](New-HelpLabel $form (Tr 'ms — время HTTP-запроса, не ICMP ping. 401 ≠ вход в аккаунт.' 'ms is HTTP request time, not ICMP ping. 401 does not prove sign-in.') 24 523 450 32 9 $false $muted)
+    $close = New-HelpButton $form (Tr 'Закрыть' 'Close') 480 513 116 34
+    $close.DialogResult = [Windows.Forms.DialogResult]::OK
+    $form.AcceptButton = $close; $form.CancelButton = $close
+    try { [void]$form.ShowDialog() } finally { $form.Dispose() }
+}
+
 function Find-NotepadPlusPlus {
     $candidates = @()
     # App Paths can point to a non-standard installed location.
@@ -2244,6 +2496,8 @@ function Refresh-TrayLanguage {
     $script:proxyInput.ToolTipText = Tr 'Например 127.0.0.1:3067. Укажи HTTP/mixed-порт своего VPN-клиента.' 'For example, 127.0.0.1:3067. Use the HTTP/mixed port from your VPN client.'
     $script:saveProxyItem.Text = Tr 'Сохранить прокси' 'Save proxy'
     $script:logItem.Text = Tr 'Открыть журнал' 'Open log'
+    $script:diagnosticsItem.Text = Tr 'Диагностика и статистика' 'Diagnostics and statistics'
+    Refresh-HealthSummary
     $script:infoItem.Text = Tr 'ⓘ О программе / инструкция' 'ⓘ About / guide'
     $script:checkUpdatesItem.Text = Tr 'Проверить обновления' 'Check for updates'
     $script:updateSourceItem.Text = Tr 'Источник обновлений…' 'Update source…'
@@ -2297,6 +2551,7 @@ function Show-Tray {
     [void](Add-TrayLabel ('Karing → AI Unlocker / Hoss    ·    v' + $appVersion) 9 $false 'secondary')
     $script:status = Add-TrayLabel (Tr '●  Ожидание команды' '●  Ready') 10 $true 'status'
     $script:statusDetail = Add-TrayLabel '' 9 $false 'secondary'
+    $script:lastCheckLabel = Add-TrayLabel '' 9 $false 'secondary'
     if ($script:configError) { Set-TrayStatus (Tr 'Укажи HTTP-прокси' 'Set the HTTP proxy') 'warning' $script:configError; $script:tray.Icon = $script:iconWarning }
     else { Set-TrayStatus (Tr 'Ожидание команды' 'Ready') 'idle' }
     [void]$script:menu.Items.Add((New-Object Windows.Forms.ToolStripSeparator))
@@ -2320,6 +2575,7 @@ function Show-Tray {
     [void]$script:menu.Items.Add($script:proxyInput)
     $script:saveProxyItem = Add-TrayAction (Tr 'Сохранить прокси' 'Save proxy')
     [void]$script:menu.Items.Add((New-Object Windows.Forms.ToolStripSeparator))
+    $script:diagnosticsItem = Add-TrayAction (Tr 'Диагностика и статистика' 'Diagnostics and statistics')
     $script:logItem = Add-TrayAction (Tr 'Открыть журнал' 'Open log')
     $script:infoItem = Add-TrayAction (Tr 'ⓘ О программе / инструкция' 'ⓘ About / guide')
     $script:checkUpdatesItem = Add-TrayAction (Tr 'Проверить обновления' 'Check for updates')
@@ -2369,6 +2625,8 @@ function Show-Tray {
         try {
             if (Test-Path -LiteralPath $script:workerResult) {
                 $res = Get-Content -LiteralPath $script:workerResult -Raw -Encoding UTF8 | ConvertFrom-Json
+                if ($quiet -and $res.notify) { $quiet = $false }
+                Refresh-HealthSummary
                 Show-TrayResult ([string]$res.message) ([bool]$res.ok -and $exitCode -eq 0) $quiet
             } else {
                 Show-TrayResult (Tr "Операция завершилась без результата (код $exitCode). Проверь журнал." "Operation ended without a result (code $exitCode). Check the log.") $false $quiet
@@ -2434,6 +2692,7 @@ function Show-Tray {
     $script:updateSourceItem.Add_Click({ $script:menu.Close(); try { Configure-GitHubRepository } catch { Show-Message $_.Exception.Message $true } })
     $script:checkItem.Add_Click({ Start-TrayAction 'Check' })
     $script:recoverItem.Add_Click({ Start-TrayAction 'Recover' })
+    $script:diagnosticsItem.Add_Click({ $script:menu.Close(); try { Show-DiagnosticsWindow } catch { Show-Message $_.Exception.Message $true } })
     $script:logItem.Add_Click({
         $script:menu.Close()
         try { Open-RecoveryLog } catch { Show-Message ((Tr 'Не удалось открыть журнал: ' 'Could not open the log: ') + $_.Exception.Message) $true }

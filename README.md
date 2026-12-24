@@ -1,92 +1,105 @@
 # Gemini Proxy Fix
 
-[![Latest release](https://img.shields.io/github/v/release/Kelltomal/Gemini-Proxy-Fix)](https://github.com/Kelltomal/Gemini-Proxy-Fix/releases/latest)
-[![Windows](https://img.shields.io/badge/platform-Windows%2011-0078D4)](https://github.com/Kelltomal/Gemini-Proxy-Fix/releases)
+**English** · [Русский](README.ru.md)
 
-A small Windows tray utility for checking and repairing the local HTTP proxy connection between a VPN client, AI Unlocker, and Gemini. It starts at Windows sign-in, does not leave a console window open, and supports manual or optional automatic repair.
+[![Latest release](https://img.shields.io/github/v/release/Kelltomal/Gemini-Proxy-Fix)](https://github.com/Kelltomal/Gemini-Proxy-Fix/releases/latest)
+[![Windows](https://img.shields.io/badge/Windows-11-0078D4)](https://github.com/Kelltomal/Gemini-Proxy-Fix/releases)
+[![PowerShell](https://img.shields.io/badge/PowerShell-5.1-5391FE)](https://learn.microsoft.com/powershell/)
+[![Checks](https://github.com/Kelltomal/Gemini-Proxy-Fix/actions/workflows/release.yml/badge.svg)](https://github.com/Kelltomal/Gemini-Proxy-Fix/actions/workflows/release.yml)
+
+A lightweight Windows tray companion for **[AI Unlocker](https://github.com/confeden/Antigravity)**. Check and repair the connection between your local HTTP proxy, AI Unlocker DNS, and the Gemini API without opening a terminal.
+
+[**Download the latest release**](https://github.com/Kelltomal/Gemini-Proxy-Fix/releases/latest) · [Report a problem](https://github.com/Kelltomal/Gemini-Proxy-Fix/issues) · [Contributing](CONTRIBUTING.md)
+
+## Interface
+
+![Illustrative preview of the Gemini Proxy Fix tray menu and diagnostics window](preview.svg)
+
+*Illustrative interface preview using sample diagnostic data, not a live connection or a Windows screenshot.*
+
+## Features
+
+| Tool | What it does |
+|---|---|
+| Connection check | Separates the upstream HTTP proxy, AI Unlocker listener, and Google API response. Shows HTTP status and request time. |
+| Restore proxy | Rechecks the upstream before changing AI Unlocker settings; only restarts the DNS task when necessary. |
+| Automatic recovery | Optional one-minute checks. Failed repairs back off for 2, 4, 8, and at most 15 minutes. |
+| Diagnostics and statistics | Last check, outage episodes, repair attempts, confirmed recoveries, and the next retry. |
+| Tray notifications | Automatic notifications appear on state changes, not on every check. |
+| Log | Opens Notepad++ in monitoring mode if available; falls back to Windows Notepad. |
+| Updates and language | GitHub release checks on startup, SHA-256 verification, and English/Russian UI with automatic language selection. |
+
+This project is independent from AI Unlocker and does not provide VPN services or Google API credentials. HTTP 401 demonstrates reachability, not successful account authentication.
 
 ## Requirements
 
-- Windows 11 with Windows PowerShell 5.1.
-- [AI Unlocker (official GitHub repository)](https://github.com/confeden/Antigravity) installed and running. Gemini Proxy Fix is an independent companion utility, not an official AI Unlocker release.
-- A VPN client with a working local HTTP or mixed proxy, such as Karing or Hoss.
-- An internet connection for GitHub release checks.
+- Windows 11 and Windows PowerShell 5.1.
+- [AI Unlocker](https://github.com/confeden/Antigravity) installed and running.
+- A VPN client with a local HTTP or mixed proxy, such as Karing or Hoss. SOCKS-only and TUN-only without HTTP proxy are not supported.
+- Internet access for GitHub release checks.
 
-This utility is not a VPN, does not supply API credentials, and does not guarantee account sign-in. SOCKS-only and TUN-only setups without a local HTTP proxy are not supported.
+## Installation
 
-## Install
+1. Open [Releases](https://github.com/Kelltomal/Gemini-Proxy-Fix/releases/latest) and download the installer ZIP, not the automatic source-code archive.
+2. Extract the full ZIP to a local folder.
+3. If an older copy is running, choose **Exit** from its tray menu. Run `Install.cmd`.
+4. The app installs its launcher and an interactive logon task for the current Windows user. No recurring scheduled task is created.
+5. Connect your VPN client, start AI Unlocker, and open the Gemini Proxy Fix tray menu with either mouse button.
 
-1. Download the installer ZIP from [the latest release](https://github.com/Kelltomal/Gemini-Proxy-Fix/releases/latest). Do not use the automatic source-code ZIP.
-2. Extract it and run `Install.cmd`.
-3. Connect your VPN client and start AI Unlocker.
-4. Open the tray menu, enter the actual local HTTP proxy address (e.g. `127.0.0.1:3067`), and select **Save proxy**.
-5. Select **Check connection**, then **Restore proxy** if needed.
+You can delete the extracted installer folder after installation.
 
-Both left-click and right-click open the tray menu. The built-in guide provides separate instructions for Karing and Hoss. If Notepad++ is available, the log opens in live monitoring mode; otherwise, Windows Notepad is used.
+### If PowerShell says the script is not digitally signed
 
-### PowerShell: script is not digitally signed
+The package contains unsigned scripts. Under `RemoteSigned`, Windows may block downloaded scripts. Verify the release source and SHA-256 digest first. The installer lists affected application scripts and asks you to type `YES` before unblocking them. You can cancel without changes.
 
-The official release contains unsigned PowerShell scripts. Windows may block
-downloaded files under the `RemoteSigned` policy.
-
-- Download the release ZIP from this repository and verify the source and GitHub SHA-256 digest.
-- Extract it locally. Run `Install.cmd`. If it detects downloaded scripts under `RemoteSigned`, it lists the two application files and asks for explicit confirmation (`YES`) before unblocking them. You can cancel without changes.
-- Alternatively, after verifying the ZIP, right-click it → **Properties → Unblock → Apply**, then extract again. If already extracted, open PowerShell in that folder and run:
+Alternatively, right-click the verified ZIP → **Properties → Unblock → Apply**, then extract again. If already extracted, open PowerShell in that folder:
 
 ```powershell
 Unblock-File -LiteralPath '.\proxy-recovery-tray.ps1', '.\github-update.ps1'
 ```
 
-This changes only those files, not the execution policy. If the policy is
-`AllSigned` or `Restricted`, the installer stops; contact your administrator
-for an approved signed installation. Check your policy with
-`Get-ExecutionPolicy -List`. See [Microsoft's guidance](https://learn.microsoft.com/powershell/module/microsoft.powershell.utility/unblock-file?view=powershell-5.1).
-No global policy changes are made.
+If `AllSigned` or `Restricted` applies, the installer stops. Contact your administrator for an approved installation. Check your policy with `Get-ExecutionPolicy -List`. [Microsoft's guidance](https://learn.microsoft.com/powershell/module/microsoft.powershell.utility/unblock-file?view=powershell-5.1). The installer does not change execution policy.
 
-### Automatic checks and repair
+## Configure your VPN client
 
-Enable **Auto-check and repair (1 min)** in the tray menu. It is off by default
-and your choice is saved locally across restarts and updates. While enabled,
-the tray checks the connection every minute and attempts the guarded repair
-only if the selected upstream is reachable but the AI Unlocker route fails
-or differs from your saved selection. Healthy connections are not restarted.
-A missing VPN or unavailable upstream does not change AI Unlocker settings.
+### Karing
 
-Automatic checks skip other active connection or update operations, update
-the tray status and journal, and do not show a notification every minute.
-Clear the checkbox to stop future checks; an already-running repair finishes
-normally. No recurring Windows scheduled task is created.
+1. Connect the VPN in Karing and locate its enabled HTTP/mixed proxy port.
+2. In Fix, enter `127.0.0.1:3067` or your actual HTTP port, then select **Save proxy**.
+3. Launch AI Unlocker. Select **Check connection**, then **Restore proxy** if needed.
 
-### Language
+### Hoss
 
-Initial language selection follows the Windows display language: Russian for a Russian UI, English otherwise. In the tray menu select **Language → Auto (Windows) / English / Русский**. The choice is applied immediately and persists between launches and updates.
+Use the same steps, but enter Hoss's actual local HTTP/mixed proxy address and port. The port depends on your configuration. Do not select a SOCKS-only port. The built-in **About / guide** explains both clients.
 
-## Updates
+## Automatic mode and diagnostics
 
-The app checks [GitHub Releases](https://github.com/Kelltomal/Gemini-Proxy-Fix/releases) at startup. When a newer stable release is available, select **Update** or **Later**. The app checks the downloaded ZIP's SHA-256 digest provided by GitHub before applying the release. The selected proxy and language remain unchanged.
+Check **Auto-check and repair (1 min)** in the tray menu. This is off by default and persists across launches. Every minute, the app checks all available stages; when the upstream is healthy but the local route fails, it attempts recovery. A stopped service or unreachable upstream is not restarted by automatic repair. Failed attempts are spaced 2 → 4 → 8 → 15 minutes apart while checks continue every minute. Healthy checks clear the backoff. Manual repair remains available.
 
-The release source is preconfigured in GitHub distribution archives; clients do not need access tokens. You can manually check for updates or change/disable the source from the tray menu.
+Open **Diagnostics and statistics** for a snapshot of the latest check. The three stage indicators are independent. “ms” measures total HTTP request time, not ICMP ping. Outages count transitions to an unhealthy connection rather than repeated checks; a confirmed recovery is counted only if an unhealthy route is successfully repaired and passes a follow-up check.
 
-## Release a new version
+Automatic checks do not overlap a running repair or update check. Uncheck the option to stop new automatic actions; a repair already underway finishes normally. Local statistics and preferences remain on your PC.
 
-After making and testing the changes on Windows, commit your files and push a new version tag:
+## Language
 
-```bash
-git add .
-git commit -m "Describe changes"
-git push origin main
-git tag v1.8.7
-git push origin v1.8.7
-```
+The app detects the Windows display language: Russian on a Russian system, English otherwise. Select **Language → Auto (Windows) / English / Русский** at any time.
 
-GitHub Actions runs the structure checks, builds the tagged release package, and publishes it as a GitHub Release. Use a new semantic version for each release. The next launch of an installed copy offers the update.
+## Updating
 
-The digest protects download integrity, not a compromised repository account; keep GitHub account access and release permissions secure. Updates do not run without the user's confirmation.
+The app offers a newer stable GitHub release at startup. Choose **Update** or **Later**, or select **Check for updates** manually. The ZIP is verified against the SHA-256 digest reported by GitHub. Selected proxy, language, automatic mode, and local statistics remain unchanged. No token is required for public releases. The digest verifies download integrity, not the security of the repository account.
 
-## Русский
+## Troubleshooting
 
-Скачайте архив из [Releases](https://github.com/Kelltomal/Gemini-Proxy-Fix/releases/latest), распакуйте и запустите `Install.cmd`. В трее откройте «Язык / Language» и выберите нужный язык. Для работы необходимы [AI Unlocker (GitHub)](https://github.com/confeden/Antigravity) и локальный HTTP/mixed-прокси VPN-клиента. Инструкция для Karing и Hoss доступна внутри приложения.
+| Result | Next step |
+|---|---|
+| Upstream unreachable | Check that your VPN is connected and that its local HTTP/mixed port matches the saved address. |
+| AI Unlocker stopped | Start AI Unlocker and run **Check connection** again. |
+| API unreachable through AI Unlocker | Inspect **Diagnostics and statistics** and the log; run **Restore proxy** if the upstream is healthy. |
+| HTTP 401 | The API is reachable without an account token. Check sign-in in the actual client separately. |
+| Installer blocked | Review the signature instructions above; do not lower system security policies. |
 
-Если PowerShell сообщает об отсутствии цифровой подписи при политике `RemoteSigned`, проверьте архив и источник, затем подтвердите разблокировку двух файлов в `Install.cmd` (введите `YES`). Можно также разблокировать проверенный ZIP в его свойствах до распаковки. При `AllSigned` или `Restricted` установка остановится; обратитесь к администратору. Политика безопасности не изменяется.
+## Development
 
-В меню трея можно включить «Автопроверка и восстановление (1 мин)». По умолчанию выключено. При недоступном внешнем HTTP-прокси настройки не изменяются; при успешной проверке перезапуска нет. Снимите галочку, чтобы остановить автопроверку.
+[Build and contribute](CONTRIBUTING.md) · [Security](SECURITY.md) · [Issues](https://github.com/Kelltomal/Gemini-Proxy-Fix/issues)
+
+Windows CI parses both PowerShell scripts, compiles the WinForms renderer, and tests the actual recovery decisions with isolated, simulated network/service boundaries. Tagged publication depends on the Windows tests. Running the application against a real VPN and AI Unlocker still needs an end-to-end Windows check.

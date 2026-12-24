@@ -25,8 +25,8 @@ class TrayContract(unittest.TestCase):
         self.assertIn("Stop-ScheduledTask -TaskName $taskName", self.s)
         self.assertIn("Start-ScheduledTask -TaskName $taskName", self.s)
     def test_nonmutating_check_is_separate(self):
-        block = self.s.split('function Invoke-CheckOnly {')[1].split('function Invoke-Recovery {')[0]
-        self.assertIn('Test-Proxy',block)
+        block = self.s.split('function Invoke-CheckOnly {')[1].split('function New-HealthState {')[0]
+        self.assertIn('Get-ProxyProbe',block)
         self.assertNotIn('Stop-ScheduledTask',block)
         self.assertNotIn('WriteAllText',block)
     def test_install_once_and_explicit_recovery_modes(self):
@@ -172,9 +172,9 @@ class TrayContract(unittest.TestCase):
         self.assertIn("Start-TrayAction 'Auto'",tick)
         self.assertIn('$script:autoTimer.Dispose()',self.s)
     def test_auto_recovery_checks_before_repair_and_skips_unreachable(self):
-        self.assertIn('function Invoke-AutoRecovery {',self.s)
-        auto=self.s.split('function Invoke-AutoRecovery {')[1].split('function Invoke-Recovery {')[0]
-        self.assertLess(auto.index('Invoke-CheckOnly'),auto.index('Invoke-Recovery'))
+        self.assertIn('function Invoke-AutoRecovery',self.s)
+        auto=self.s.split('function Invoke-AutoRecovery')[1].split('function Invoke-Recovery {')[0]
+        self.assertLess(auto.index('Invoke-CheckOnly'),auto.index('Invoke-RepairAndVerify'))
         self.assertIn('$result.ok -or -not $result.repairEligible',auto)
         self.assertIn('Read-AutoRecoveryEnabled',auto)
         self.assertIn("Invoke-Worker 'Auto'",self.s)
@@ -183,7 +183,7 @@ class TrayContract(unittest.TestCase):
     def test_auto_checks_use_worker_and_do_not_spam_notifications(self):
         self.assertIn("$script:workerAction -eq 'Auto'",self.s)
         self.assertIn('-not $quiet -and -not $script:menu.Visible',self.s)
-        self.assertIn("elseif ($action -eq 'Auto') { $result = Invoke-AutoRecovery }",self.s)
+        self.assertIn("elseif ($action -eq 'Auto') { $result = Invoke-AutoRecovery $health }",self.s)
     def test_auto_checkbox_is_inline_and_refreshes_when_toggled(self):
         self.assertIn('function Refresh-AutoCheckbox',self.s)
         self.assertIn('protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)',self.s)
@@ -203,4 +203,23 @@ class TrayContract(unittest.TestCase):
     def test_auto_checkbox_is_centered_on_text_rectangle(self):
         self.assertIn('text.Top + (text.Height - size) / 2f',self.s)
         self.assertNotIn('(menuItem.Height - size) / 2f',self.s)
+    def test_diagnostics_store_http_latency_and_individual_stage_states(self):
+        for label in ('Get-ProxyProbe','upstreamListener','upstreamCode','upstreamMs','serviceState','agListener','googleCode','googleMs','checkedAt'):
+            self.assertIn(label,self.s)
+        self.assertIn('%{http_code}|%{time_total}',self.s)
+        self.assertIn('function Show-DiagnosticsWindow',self.s)
+        self.assertIn('Diagnostics and statistics',self.s)
+    def test_repair_backoff_persists_and_only_notifies_on_state_change(self):
+        for label in ('gemini-proxy-health.json','nextRepairAt','failedRepairCount','lastFailureAt','repairAttempts','successfulRecoveries','outages','Update-HealthState'):
+            self.assertIn(label,self.s)
+        self.assertIn('Get-RepairDelaySeconds',self.s)
+        self.assertIn('$res.notify',self.s)
+        self.assertIn('Invoke-HealthOperation',self.s)
+    def test_windows_behavior_checks_gate_release(self):
+        self.assertTrue(Path('test_windows.ps1').is_file())
+        workflow=Path('.github/workflows/release.yml').read_text()
+        self.assertIn('runs-on: windows-latest',workflow)
+        self.assertIn('test_windows.ps1',workflow)
+        self.assertIn('needs: windows-checks',workflow)
+        self.assertIn("startsWith(github.ref, 'refs/tags/v')",workflow)
 if __name__ == '__main__': unittest.main()
