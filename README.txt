@@ -35,11 +35,18 @@ Open log uses Notepad++ 8.4.1+ with Monitoring (tail -f) where available;
 otherwise it opens Windows Notepad. Older Notepad++ versions require manual
 activation of View → Monitoring (tail -f).
 
-The app performs no periodic network repair; repairs are manual.
+AUTOMATIC CHECKS
+Enable Auto-check and repair (1 min) in the tray menu (off by default).
+The choice persists. The app checks every minute while enabled and repairs
+only when the selected upstream is reachable and the AI Unlocker route
+fails or differs from the saved selection. No changes when upstream is down,
+and no restart of a healthy connection. It skips busy/update cycles and
+does not show a balloon every minute. Uncheck to stop future checks.
+An in-progress repair finishes normally. No repeating scheduled task.
 HTTP 401 confirms API reachability without confirming account sign-in.
 The utility does not replace a VPN and supports local HTTP/mixed proxies only.
-22 static structure checks passed. Windows runtime tests of the installer,
-language controls and update cycle are still required.
+26 static structure checks passed. Windows runtime tests of automatic
+repair, installer, language controls and update cycle are still required.
 
 РУССКИЙ: распакуй архив, запусти Install.cmd. Настрой язык через Language /
 Язык, адрес HTTP-прокси — в меню трея. Инструкция для Karing и Hoss внутри.
@@ -47,3 +54,7 @@ language controls and update cycle are still required.
 Если при RemoteSigned нет цифровой подписи, проверьте источник и архив,
 затем подтвердите разблокировку в Install.cmd, введя YES. При AllSigned или
 Restricted обратитесь к администратору. Политика Windows не изменяется.
+
+Автопроверка и восстановление (1 мин) включаются галочкой в меню трея.
+По умолчанию выключено. Настройка сохраняется, при недоступном внешнем
+прокси ничего не изменяется. Сними галочку для остановки новых проверок.

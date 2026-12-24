@@ -152,4 +152,34 @@ class TrayContract(unittest.TestCase):
             self.assertIn('AllSigned',doc)
             self.assertIn('Unblock-File',doc)
         self.assertIn('https://github.com/confeden/Antigravity',self.s)
+    def test_auto_recovery_is_opt_in_and_persistent(self):
+        self.assertIn('gemini-auto-recovery.json',self.s)
+        self.assertIn('function Read-AutoRecoveryEnabled',self.s)
+        self.assertIn('function Set-AutoRecoveryEnabled',self.s)
+        self.assertIn('$saved.enabled -is [bool]',self.s)
+        self.assertIn('return $false',self.s.split('function Read-AutoRecoveryEnabled {')[1].split('function Set-AutoRecoveryEnabled')[0])
+        self.assertIn('$script:autoItem.Checked', self.s)
+        self.assertIn('Auto-check and repair (1 min)', self.s)
+        self.assertIn('$script:menu.ShowCheckMargin = $true',self.s)
+    def test_auto_timer_runs_only_when_enabled_and_no_workers(self):
+        self.assertIn('$script:autoTimer.Interval = 60000',self.s)
+        tick=self.s.split('$script:autoTimer.Add_Tick({')[1].split('})',1)[0]
+        self.assertIn('$script:autoEnabled',tick)
+        self.assertIn('$script:worker',tick)
+        self.assertIn('$script:updateWorker',tick)
+        self.assertIn("Start-TrayAction 'Auto'",tick)
+        self.assertIn('$script:autoTimer.Dispose()',self.s)
+    def test_auto_recovery_checks_before_repair_and_skips_unreachable(self):
+        self.assertIn('function Invoke-AutoRecovery {',self.s)
+        auto=self.s.split('function Invoke-AutoRecovery {')[1].split('function Invoke-Recovery {')[0]
+        self.assertLess(auto.index('Invoke-CheckOnly'),auto.index('Invoke-Recovery'))
+        self.assertIn('$result.ok -or -not $result.repairEligible',auto)
+        self.assertIn('Read-AutoRecoveryEnabled',auto)
+        self.assertIn("Invoke-Worker 'Auto'",self.s)
+        self.assertIn('repairEligible = $repairEligible',self.s)
+        self.assertIn("$upstreamOK -and -not $local",self.s)
+    def test_auto_checks_use_worker_and_do_not_spam_notifications(self):
+        self.assertIn("$script:workerAction -eq 'Auto'",self.s)
+        self.assertIn('-not $quiet -and -not $script:menu.Visible',self.s)
+        self.assertIn("elseif ($action -eq 'Auto') { $result = Invoke-AutoRecovery }",self.s)
 if __name__ == '__main__': unittest.main()

@@ -1,14 +1,14 @@
 ﻿# Gemini Proxy Fix — Windows PowerShell 5.1 / Windows 11
-# Install registers this file for the current user's interactive logon, no periodic repair.
+# Install registers this file for the current user's interactive logon, with optional automatic repair inside the tray.
 [CmdletBinding()]
 param(
-    [ValidateSet('Install','Tray','Check','Recover','Uninstall')]
+    [ValidateSet('Install','Tray','Check','Recover','Auto','Uninstall')]
     [string]$Mode = 'Install',
     [string]$ResultFile = ''
 )
 $ErrorActionPreference = 'Stop'
 $appName = 'Gemini Proxy Fix'
-$appVersion = '1.8.2'
+$appVersion = '1.8.3'
 $githubConfigPath = Join-Path (Join-Path $env:LOCALAPPDATA 'AGUnlocker') 'proxy-recovery-tray.github.json'
 $appTooltip = 'Gemini Proxy Fix | HTTP proxy + AI Unlocker'
 if ($env:OS -ne 'Windows_NT') { throw 'Windows is required.' }
@@ -16,6 +16,7 @@ $root = Join-Path $env:LOCALAPPDATA 'AGUnlocker'
 $installedScript = Join-Path $root 'proxy-recovery-tray.ps1'
 $launcherPath = Join-Path $root 'gemini-proxy-fix-launcher.exe'
 $configPath = Join-Path $root 'proxy-recovery-tray.config.json'
+$autoPath = Join-Path $root 'gemini-auto-recovery.json'
 $taskName = 'AG Unlocker DNS'
 $trayTaskName = 'AG Unlocker Proxy Recovery Tray'
 $upstream = '127.0.0.1:3067'
@@ -87,6 +88,29 @@ function Save-ProxySelection([string]$value) {
     return $selected
 }
 
+function Read-AutoRecoveryEnabled {
+    try {
+        if (Test-Path -LiteralPath $autoPath) {
+            $saved = Get-Content -LiteralPath $autoPath -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($saved.enabled -is [bool]) { return $saved.enabled }
+        }
+    } catch {}
+    return $false
+}
+function Set-AutoRecoveryEnabled([bool]$enabled) {
+    $tmp = $autoPath + '.tmp'
+    [IO.File]::WriteAllText($tmp, (@{enabled=$enabled} | ConvertTo-Json -Compress), $utf8)
+    if (Test-Path -LiteralPath $autoPath) {
+        [IO.File]::Replace($tmp, $autoPath, ($autoPath + '.previous'))
+    } else { [IO.File]::Move($tmp,$autoPath) }
+    $script:autoEnabled = Read-AutoRecoveryEnabled
+    $script:autoItem.Checked = $script:autoEnabled
+    if ($script:autoEnabled) {
+        $script:autoTimer.Start()
+        if ($null -eq $script:worker -and $null -eq $script:updateWorker) { Start-TrayAction 'Auto' }
+    } else { $script:autoTimer.Stop() }
+}
+
 function Write-RecoveryLog([string]$message) {
     $log = Join-Path $root 'proxy-recovery.log'
     if ((Test-Path -LiteralPath $log) -and (Get-Item -LiteralPath $log).Length -gt 131072) {
@@ -102,8 +126,8 @@ function Test-Port([int]$port) {
     $listener = Get-NetTCPConnection -State Listen -LocalAddress '127.0.0.1' -LocalPort $port -ErrorAction SilentlyContinue
     return [bool]($listener | Where-Object { (Get-Process -Id $_.OwningProcess -ErrorAction SilentlyContinue).ProcessName -eq 'ag_dns' })
 }
-function New-Result([bool]$ok, [string]$message) {
-    return [pscustomobject]@{ ok = $ok; message = $message }
+function New-Result([bool]$ok, [string]$message, [bool]$repairEligible = $false) {
+    return [pscustomobject]@{ ok = $ok; message = $message; repairEligible = $repairEligible }
 }
 function Invoke-CheckOnly {
     if ($script:configError) { return (New-Result $false $script:configError) }
@@ -118,14 +142,25 @@ function Invoke-CheckOnly {
             $upstreamFile = Join-Path $root 'upstream.txt'
             if ($configured -ne $upstream -or -not $current.own_proxy_enabled -or -not (Test-Path -LiteralPath $upstreamFile) -or
                 (Get-Content -LiteralPath $upstreamFile -Raw).Trim() -ne $upstream) {
-                return (New-Result $false (Tr 'Выбранный HTTP-прокси доступен, но адрес AI Unlocker отличается. Нажми «Восстановить прокси».' 'The selected HTTP proxy is reachable, but AI Unlocker uses a different address. Select Restore proxy.'))
+                return (New-Result $false (Tr 'Выбранный HTTP-прокси доступен, но адрес AI Unlocker отличается. Нажми «Восстановить прокси».' 'The selected HTTP proxy is reachable, but AI Unlocker uses a different address. Select Restore proxy.') $true)
             }
-        } catch { return (New-Result $false (Tr 'HTTP-прокси доступен, но настройка AI Unlocker не подтверждена. Нажми «Восстановить прокси».' 'The HTTP proxy is reachable, but the AI Unlocker configuration could not be verified. Select Restore proxy.')) }
+        } catch { return (New-Result $false (Tr 'HTTP-прокси доступен, но настройка AI Unlocker не подтверждена. Нажми «Восстановить прокси».' 'The HTTP proxy is reachable, but the AI Unlocker configuration could not be verified. Select Restore proxy.') $true) }
     }
-    return (New-Result ($upstreamOK -and $local) (Tr "HTTP-прокси ${upstream}: $k; AG Unlocker 53129: $l" "HTTP proxy ${upstream}: $k; AG Unlocker 53129: $l"))
+    return (New-Result ($upstreamOK -and $local) (Tr "HTTP-прокси ${upstream}: $k; AG Unlocker 53129: $l" "HTTP proxy ${upstream}: $k; AG Unlocker 53129: $l") ($upstreamOK -and -not $local))
+}
+function Invoke-AutoRecovery {
+    if (-not (Read-AutoRecoveryEnabled)) {
+        return (New-Result $true (Tr 'Автопроверка отключена.' 'Automatic checks disabled.'))
+    }
+    $result = Invoke-CheckOnly
+    # A healthy route or unreachable upstream must not trigger a restart.
+    if ($result.ok -or -not $result.repairEligible) { return $result }
+    # Re-read opt-in before beginning any changes (the checkbox may have been cleared).
+    if (-not (Read-AutoRecoveryEnabled)) { return $result }
+    return (Invoke-Recovery)
 }
 function Invoke-Recovery {
-    # The original recovery procedure, invoked only on demand.
+    # The same guarded recovery procedure is used by manual and opted-in automatic repair.
     if ($script:configError) { return (New-Result $false $script:configError) }
     $task = Get-ScheduledTask -TaskName $taskName
     if ($task.State -ne 'Running') {
@@ -145,7 +180,7 @@ function Invoke-Recovery {
     $routeChanged = (-not $sameProxy) -or (-not $hasUpstream)
     $settingsHealthy = $settings.own_proxy_enabled -and $sameProxy -and $settings.custom_dns -and $hasUpstream
     $portHealthy = Test-Port 53129
-    # A manual repair must really check the upstream; never mutate it if unreachable.
+    # Every repair rechecks the upstream; never mutate settings if it is unreachable.
     if (-not (Test-Proxy ('http://' + $upstream))) {
         return (New-Result $false (Tr "HTTP-прокси $upstream недоступен. Настройки AG Unlocker не изменены." "HTTP proxy $upstream is unreachable. AG Unlocker settings were not changed."))
     }
@@ -332,7 +367,7 @@ function Install-Tray {
     $trigger = New-ScheduledTaskTrigger -AtLogOn -User $identity.Name
     $principal = New-ScheduledTaskPrincipal -UserId $ownerSid -LogonType Interactive -RunLevel Limited
     $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
-    Register-ScheduledTask -TaskPath $taskPath -TaskName $trayTaskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Description 'Gemini Proxy Fix: local HTTP proxy / AI Unlocker connection repair. Runs at logon; repair on demand.' -Force | Out-Null
+    Register-ScheduledTask -TaskPath $taskPath -TaskName $trayTaskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Description 'Gemini Proxy Fix: local HTTP proxy / AI Unlocker connection repair. Runs at logon; optional in-tray self-repair.' -Force | Out-Null
     $registered = Get-OwnedTrayTask
     if ($null -eq $registered) { throw 'Task registration could not be verified.' }
     $legacyDisabled = @(Disable-LegacyRecoveryTasks)
@@ -358,6 +393,7 @@ function Invoke-Worker([string]$action) {
             $result = New-Result $false (Tr 'Уже выполняется другая операция.' 'Another operation is already running.')
         } else {
             if ($action -eq 'Check') { $result = Invoke-CheckOnly }
+            elseif ($action -eq 'Auto') { $result = Invoke-AutoRecovery }
             else { $result = Invoke-Recovery }
             # Check mode changes no settings, but records the connection result.
             Write-RecoveryLog ($action + ': ' + $result.message)
@@ -1731,7 +1767,7 @@ function New-EmbeddedIcon([string]$data) {
 function Initialize-MenuStyle {
     $script:darkMenu = $false
     $script:menu.ShowImageMargin = $false
-    $script:menu.ShowCheckMargin = $false
+    $script:menu.ShowCheckMargin = $true
     $script:menu.ShowItemToolTips = $true
     $script:menu.Font = [Drawing.Font]::new('Segoe UI', 10)
     $script:menu.Padding = [Windows.Forms.Padding]::new(6,5,6,5)
@@ -1831,14 +1867,14 @@ function Set-TrayStatus([string]$message,[string]$state,[string]$detail = '') {
     }
 }
 
-function Show-TrayResult([string]$message, [bool]$ok) {
+function Show-TrayResult([string]$message, [bool]$ok, [bool]$quiet = $false) {
     if ($ok) { Set-TrayStatus (Tr 'Последняя операция успешна' 'Last operation successful') 'ok' $message }
     else { Set-TrayStatus (Tr 'Требуется проверка' 'Attention required') 'warning' $message }
     $script:tray.Icon = if ($ok) { $script:iconOK } else { $script:iconWarning }
     $script:tray.BalloonTipTitle = $appName
     $script:tray.BalloonTipText = $message
     $script:tray.BalloonTipIcon = if ($ok) { [Windows.Forms.ToolTipIcon]::Info } else { [Windows.Forms.ToolTipIcon]::Warning }
-    if (-not $script:menu.Visible) { $script:tray.ShowBalloonTip(4000) }
+    if (-not $quiet -and -not $script:menu.Visible) { $script:tray.ShowBalloonTip(4000) }
 }
 function Set-TrayBusy([bool]$busy) {
     $script:checkItem.Enabled = -not $busy
@@ -1851,8 +1887,10 @@ function Set-TrayBusy([bool]$busy) {
 }
 function Start-TrayAction([string]$action) {
     if ($null -ne $script:worker) { return }
+    if ($action -eq 'Auto' -and (-not $script:autoEnabled -or $null -ne $script:updateWorker)) { return }
+    $script:workerAction = $action
     Set-TrayBusy $true
-    if ($action -eq 'Check') { Set-TrayStatus (Tr 'Проверка соединения…' 'Checking connection…') 'idle' (Tr 'Проверяю внешний и внутренний прокси.' 'Checking the upstream and local proxy.') } else { Set-TrayStatus (Tr 'Восстановление…' 'Restoring…') 'idle' (Tr 'Проверяю маршрут и параметры AI Unlocker.' 'Checking the route and AI Unlocker settings.') }
+    if ($action -in @('Check','Auto')) { Set-TrayStatus (Tr 'Проверка соединения…' 'Checking connection…') 'idle' (Tr 'Проверяю внешний и внутренний прокси.' 'Checking the upstream and local proxy.') } else { Set-TrayStatus (Tr 'Восстановление…' 'Restoring…') 'idle' (Tr 'Проверяю маршрут и параметры AI Unlocker.' 'Checking the route and AI Unlocker settings.') }
     $script:tray.Icon = $script:iconIdle
     $script:workerResult = Join-Path $env:TEMP ('AGUnlocker-recovery-' + [Guid]::NewGuid().ToString('N') + '.json')
     try {
@@ -1869,7 +1907,7 @@ function Start-TrayAction([string]$action) {
     } catch {
         $script:worker = $null
         Set-TrayBusy $false
-        Show-TrayResult ((Tr 'Не удалось запустить операцию: ' 'Could not start the operation: ') + $_.Exception.Message) $false
+        Show-TrayResult ((Tr 'Не удалось запустить операцию: ' 'Could not start the operation: ') + $_.Exception.Message) $false ($action -eq 'Auto')
     }
 }
 
@@ -1967,7 +2005,7 @@ function Show-HelpWindow {
     [void](New-HelpLabel $form (Tr '●  Ожидание' '●  Ready') 26 504 176 25 10 $true $blue)
     [void](New-HelpLabel $form (Tr '●  Успех' '●  Success') 211 504 168 25 10 $true ([Drawing.Color]::FromArgb(73,228,164)))
     [void](New-HelpLabel $form (Tr '●  Нужна проверка' '●  Attention required') 392 504 205 25 10 $true ([Drawing.Color]::FromArgb(255,195,81)))
-    [void](New-HelpLabel $form (Tr 'Автозапуск при входе в Windows. Автоматического восстановления нет.' 'Starts when you sign in to Windows. No automatic repair.') 24 548 444 27 9 $false $muted)
+    [void](New-HelpLabel $form (Tr 'Автозапуск при входе в Windows. Автопроверка и восстановление — по желанию.' 'Starts at Windows sign-in. Optional automatic checks and repair.') 24 548 444 27 9 $false $muted)
     $upstreamLink = New-HelpButton $form (Tr 'AI Unlocker — GitHub' 'AI Unlocker — GitHub') 24 581 444 34
     $upstreamLink.Add_Click({ Start-Process 'https://github.com/confeden/Antigravity' })
     $close = New-HelpButton $form (Tr 'Закрыть' 'Close') 480 581 116 34
@@ -2144,6 +2182,8 @@ function Start-ApplyDownloadedUpdate([string]$id) {
 function Refresh-TrayLanguage {
     $script:checkItem.Text = Tr 'Проверить соединение' 'Check connection'
     $script:recoverItem.Text = Tr 'Восстановить прокси' 'Restore proxy'
+    $script:autoItem.Text = Tr 'Автопроверка и восстановление (1 мин)' 'Auto-check and repair (1 min)'
+    $script:autoItem.ToolTipText = Tr 'Проверять каждую минуту и восстанавливать только при необходимости.' 'Check every minute and repair only when needed.'
     $script:proxyLabel.Text = Tr 'Локальный HTTP-прокси' 'Local HTTP proxy'
     $script:proxyInput.ToolTipText = Tr 'Например 127.0.0.1:3067. Укажи HTTP/mixed-порт своего VPN-клиента.' 'For example, 127.0.0.1:3067. Use the HTTP/mixed port from your VPN client.'
     $script:saveProxyItem.Text = Tr 'Сохранить прокси' 'Save proxy'
@@ -2181,6 +2221,8 @@ function Show-Tray {
     try { $acquired = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $acquired = $true }
     if (-not $acquired) { $mutex.Dispose(); return }
     $script:worker = $null
+    $script:workerAction = ''
+    $script:autoEnabled = Read-AutoRecoveryEnabled
     $script:workerResult = $null
     $script:updateWorker = $null
     $script:updateResultFile = $null
@@ -2202,6 +2244,9 @@ function Show-Tray {
     [void]$script:menu.Items.Add((New-Object Windows.Forms.ToolStripSeparator))
     $script:checkItem = Add-TrayAction (Tr 'Проверить соединение' 'Check connection')
     $script:recoverItem = Add-TrayAction (Tr 'Восстановить прокси' 'Restore proxy')
+    $script:autoItem = Add-TrayAction (Tr 'Автопроверка и восстановление (1 мин)' 'Auto-check and repair (1 min)')
+    $script:autoItem.CheckOnClick = $false
+    $script:autoItem.Checked = $script:autoEnabled
     [void]$script:menu.Items.Add((New-Object Windows.Forms.ToolStripSeparator))
     $script:proxyLabel = Add-TrayLabel (Tr 'Локальный HTTP-прокси' 'Local HTTP proxy') 9 $true 'secondary'
     $script:proxyInput = New-Object Windows.Forms.ToolStripTextBox
@@ -2253,26 +2298,37 @@ function Show-Tray {
         }
     })
     $script:timer = New-Object Windows.Forms.Timer
-    # This timer polls only the already-running manual worker, not the network.
+    # Polls the already-running worker without blocking the UI.
     $script:timer.Interval = 500
     $script:timer.Add_Tick({
         if ($null -eq $script:worker -or -not $script:worker.HasExited) { return }
         $script:timer.Stop()
         $exitCode = $script:worker.ExitCode
+        $quiet = $script:workerAction -eq 'Auto'
         try {
             if (Test-Path -LiteralPath $script:workerResult) {
                 $res = Get-Content -LiteralPath $script:workerResult -Raw -Encoding UTF8 | ConvertFrom-Json
-                Show-TrayResult ([string]$res.message) ([bool]$res.ok -and $exitCode -eq 0)
+                Show-TrayResult ([string]$res.message) ([bool]$res.ok -and $exitCode -eq 0) $quiet
             } else {
-                Show-TrayResult (Tr "Операция завершилась без результата (код $exitCode). Проверь журнал." "Operation ended without a result (code $exitCode). Check the log.") $false
+                Show-TrayResult (Tr "Операция завершилась без результата (код $exitCode). Проверь журнал." "Operation ended without a result (code $exitCode). Check the log.") $false $quiet
             }
-        } catch { Show-TrayResult ((Tr 'Ошибка чтения результата: ' 'Could not read the result: ') + $_.Exception.Message) $false }
+        } catch { Show-TrayResult ((Tr 'Ошибка чтения результата: ' 'Could not read the result: ') + $_.Exception.Message) $false $quiet }
         finally {
             Remove-Item -LiteralPath $script:workerResult -ErrorAction SilentlyContinue
             $script:worker.Dispose()
             $script:worker = $null
             Set-TrayBusy $false
         }
+    })
+    $script:autoTimer = New-Object Windows.Forms.Timer
+    $script:autoTimer.Interval = 60000
+    $script:autoTimer.Add_Tick({
+        if (-not $script:autoEnabled -or $null -ne $script:worker -or $null -ne $script:updateWorker) { return }
+        Start-TrayAction 'Auto'
+    })
+    $script:autoItem.Add_Click({
+        try { Set-AutoRecoveryEnabled (-not $script:autoEnabled) }
+        catch { Show-TrayResult $_.Exception.Message $false }
     })
     $script:saveProxyItem.Add_Click({ Save-ProxyFromMenu })
     $script:proxyInput.Add_KeyDown({
@@ -2288,7 +2344,7 @@ function Show-Tray {
     $script:updateTimer.Interval = 700
     $script:updateTimer.Add_Tick({
         if ($null -eq $script:updateWorker -or -not $script:updateWorker.HasExited) { return }
-        # If a manual recovery is active, wait for it to finish before applying a release.
+        # Wait for any connection worker before applying a release.
         if ($null -ne $script:worker) { return }
         $script:updateTimer.Stop()
         $res = $null
@@ -2332,8 +2388,11 @@ function Show-Tray {
     $script:exitItem.Add_Click({ $script:menu.Close(); [Windows.Forms.Application]::Exit() })
     $script:tray.Visible = $true
     Start-GitHubUpdateCheck $false
+    if ($script:autoEnabled) { $script:autoTimer.Start() }
     try { [Windows.Forms.Application]::Run() }
     finally {
+        $script:autoTimer.Stop()
+        $script:autoTimer.Dispose()
         $script:timer.Stop()
         $script:timer.Dispose()
         $script:updateTimer.Stop()
@@ -2353,13 +2412,14 @@ try {
     switch ($Mode) {
         'Install' {
             $legacyDisabled = @(Install-Tray)
-            $summary = (Tr 'Задача автозапуска зарегистрирована. Gemini Proxy Fix запускается при входе в Windows; восстановление только по команде.' 'Startup task registered. Gemini Proxy Fix starts when you sign in to Windows; repair is manual.')
+            $summary = (Tr 'Задача автозапуска зарегистрирована. Gemini Proxy Fix запускается при входе в Windows; автопроверка включается в меню.' 'Startup task registered. Gemini Proxy Fix starts when you sign in to Windows; enable automatic checks in the menu.')
             if ($legacyDisabled.Count) { $summary += ([Environment]::NewLine + (Tr 'Старые периодические задачи отключены: ' 'Previous recurring tasks disabled: ') + ($legacyDisabled -join ', ')) }
             Show-Message $summary
         }
         'Tray' { Read-ProxySelection; Show-Tray }
         'Check' { Read-ProxySelection; Invoke-Worker 'Check' }
         'Recover' { Read-ProxySelection; Invoke-Worker 'Recover' }
+        'Auto' { Read-ProxySelection; Invoke-Worker 'Auto' }
         'Uninstall' {
             Remove-TrayAutorun
             Show-Message (Tr 'Автозапуск удалён. Если иконка уже запущена, выбери «Выход» в её меню.' 'Startup removed. If the tray app is running, select Exit in its menu.')
