@@ -160,7 +160,8 @@ class TrayContract(unittest.TestCase):
         self.assertIn('return $false',self.s.split('function Read-AutoRecoveryEnabled {')[1].split('function Set-AutoRecoveryEnabled')[0])
         self.assertIn('$script:autoItem.Checked', self.s)
         self.assertIn('Auto-check and repair (1 min)', self.s)
-        self.assertIn('$script:menu.ShowCheckMargin = $true',self.s)
+        self.assertIn('$script:menu.ShowCheckMargin = $false',self.s)
+        self.assertNotIn('$script:menu.ShowCheckMargin = $true',self.s)
     def test_auto_timer_runs_only_when_enabled_and_no_workers(self):
         self.assertIn('$script:autoTimer.Interval = 60000',self.s)
         tick=self.s.split('$script:autoTimer.Add_Tick({')[1].split('})',1)[0]
@@ -182,4 +183,15 @@ class TrayContract(unittest.TestCase):
         self.assertIn("$script:workerAction -eq 'Auto'",self.s)
         self.assertIn('-not $quiet -and -not $script:menu.Visible',self.s)
         self.assertIn("elseif ($action -eq 'Auto') { $result = Invoke-AutoRecovery }",self.s)
+    def test_auto_checkbox_is_inline_and_refreshes_when_toggled(self):
+        self.assertIn('function Refresh-AutoCheckbox',self.s)
+        self.assertIn("'☑'",self.s)
+        self.assertIn("'☐'",self.s)
+        self.assertIn('$script:autoItem.Text = $mark',self.s)
+        setter=self.s.split('function Set-AutoRecoveryEnabled')[1].split('function Write-RecoveryLog')[0]
+        self.assertIn('Refresh-AutoCheckbox',setter)
+        lang=self.s.split('function Refresh-TrayLanguage')[1].split('function Set-LanguageChoice')[0]
+        self.assertIn('Refresh-AutoCheckbox',lang)
+        self.assertIn('$script:languageItem.DropDown.ShowCheckMargin = $false',self.s)
+        self.assertIn('$script:languageItem.DropDown.ShowImageMargin = $false',self.s)
 if __name__ == '__main__': unittest.main()

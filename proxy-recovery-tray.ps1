@@ -8,7 +8,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $appName = 'Gemini Proxy Fix'
-$appVersion = '1.8.3'
+$appVersion = '1.8.4'
 $githubConfigPath = Join-Path (Join-Path $env:LOCALAPPDATA 'AGUnlocker') 'proxy-recovery-tray.github.json'
 $appTooltip = 'Gemini Proxy Fix | HTTP proxy + AI Unlocker'
 if ($env:OS -ne 'Windows_NT') { throw 'Windows is required.' }
@@ -104,7 +104,7 @@ function Set-AutoRecoveryEnabled([bool]$enabled) {
         [IO.File]::Replace($tmp, $autoPath, ($autoPath + '.previous'))
     } else { [IO.File]::Move($tmp,$autoPath) }
     $script:autoEnabled = Read-AutoRecoveryEnabled
-    $script:autoItem.Checked = $script:autoEnabled
+    Refresh-AutoCheckbox
     if ($script:autoEnabled) {
         $script:autoTimer.Start()
         if ($null -eq $script:worker -and $null -eq $script:updateWorker) { Start-TrayAction 'Auto' }
@@ -1767,7 +1767,7 @@ function New-EmbeddedIcon([string]$data) {
 function Initialize-MenuStyle {
     $script:darkMenu = $false
     $script:menu.ShowImageMargin = $false
-    $script:menu.ShowCheckMargin = $true
+    $script:menu.ShowCheckMargin = $false
     $script:menu.ShowItemToolTips = $true
     $script:menu.Font = [Drawing.Font]::new('Segoe UI', 10)
     $script:menu.Padding = [Windows.Forms.Padding]::new(6,5,6,5)
@@ -2179,10 +2179,16 @@ function Start-ApplyDownloadedUpdate([string]$id) {
 }
 
 
+function Refresh-AutoCheckbox {
+    # Hide the native WinForms check gutter; show the check directly in the menu title.
+    $script:autoItem.Checked = $script:autoEnabled
+    $mark = if ($script:autoEnabled) { '☑' } else { '☐' }
+    $script:autoItem.Text = $mark + '  ' + (Tr 'Автопроверка и восстановление (1 мин)' 'Auto-check and repair (1 min)')
+}
 function Refresh-TrayLanguage {
     $script:checkItem.Text = Tr 'Проверить соединение' 'Check connection'
     $script:recoverItem.Text = Tr 'Восстановить прокси' 'Restore proxy'
-    $script:autoItem.Text = Tr 'Автопроверка и восстановление (1 мин)' 'Auto-check and repair (1 min)'
+    Refresh-AutoCheckbox
     $script:autoItem.ToolTipText = Tr 'Проверять каждую минуту и восстанавливать только при необходимости.' 'Check every minute and repair only when needed.'
     $script:proxyLabel.Text = Tr 'Локальный HTTP-прокси' 'Local HTTP proxy'
     $script:proxyInput.ToolTipText = Tr 'Например 127.0.0.1:3067. Укажи HTTP/mixed-порт своего VPN-клиента.' 'For example, 127.0.0.1:3067. Use the HTTP/mixed port from your VPN client.'
@@ -2194,10 +2200,12 @@ function Refresh-TrayLanguage {
     $script:disableItem.Text = Tr 'Отключить автозапуск' 'Disable startup'
     $script:exitItem.Text = Tr 'Выход' 'Exit'
     $script:languageItem.Text = Tr 'Язык / Language' 'Language / Язык'
-    $script:langAutoItem.Text = Tr 'Авто (Windows)' 'Auto (Windows)'
     $script:langAutoItem.Checked = $script:languageChoice -eq 'auto'
     $script:langEnItem.Checked = $script:languageChoice -eq 'en'
     $script:langRuItem.Checked = $script:languageChoice -eq 'ru'
+    $script:langAutoItem.Text = $(if ($script:langAutoItem.Checked) { '●  ' } else { '○  ' }) + (Tr 'Авто (Windows)' 'Auto (Windows)')
+    $script:langEnItem.Text = $(if ($script:langEnItem.Checked) { '●  ' } else { '○  ' }) + 'English'
+    $script:langRuItem.Text = $(if ($script:langRuItem.Checked) { '●  ' } else { '○  ' }) + 'Русский'
     $script:tray.Text = Tr 'Gemini Proxy Fix | HTTP-прокси + AI Unlocker' 'Gemini Proxy Fix | HTTP proxy + AI Unlocker'
     Read-ProxySelection
     if ($script:configError) { Set-TrayStatus (Tr 'Укажи HTTP-прокси' 'Set the HTTP proxy') 'warning' $script:configError; $script:tray.Icon = $script:iconWarning }
@@ -2269,6 +2277,8 @@ function Show-Tray {
     $script:langAutoItem = $script:languageItem.DropDownItems.Add('Auto (Windows)')
     $script:langEnItem = $script:languageItem.DropDownItems.Add('English')
     $script:langRuItem = $script:languageItem.DropDownItems.Add('Русский')
+    $script:languageItem.DropDown.ShowCheckMargin = $false
+    $script:languageItem.DropDown.ShowImageMargin = $false
     $script:languageItem.DropDown.Renderer = $script:menu.Renderer
     if ($script:darkMenu) {
         $script:languageItem.DropDown.BackColor = $script:menu.BackColor
