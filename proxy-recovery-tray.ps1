@@ -8,7 +8,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $appName = 'Gemini Proxy Fix'
-$appVersion = '1.8.4'
+$appVersion = '1.8.5'
 $githubConfigPath = Join-Path (Join-Path $env:LOCALAPPDATA 'AGUnlocker') 'proxy-recovery-tray.github.json'
 $appTooltip = 'Gemini Proxy Fix | HTTP proxy + AI Unlocker'
 if ($env:OS -ne 'Windows_NT') { throw 'Windows is required.' }
@@ -1799,6 +1799,48 @@ public sealed class GeminiMenuRenderer : ToolStripProfessionalRenderer {
             }
         }
     }
+    private static void DrawAutoCheckbox(Graphics graphics, RectangleF box, bool isChecked) {
+        var state = graphics.Save();
+        try {
+            graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            float stroke = Math.Max(1f, box.Width / 12f);
+            Color border = isChecked ? Color.FromArgb(80,151,255) : Color.FromArgb(151,173,201);
+            if (isChecked) {
+                using (SolidBrush fill = new SolidBrush(border)) { graphics.FillRectangle(fill, box); }
+            }
+            using (Pen outline = new Pen(border, stroke)) {
+                graphics.DrawRectangle(outline, box.X, box.Y, box.Width, box.Height);
+            }
+            if (isChecked) {
+                using (Pen check = new Pen(Color.White, stroke * 1.65f)) {
+                    check.StartCap = System.Drawing.Drawing2D.LineCap.Round;
+                    check.EndCap = System.Drawing.Drawing2D.LineCap.Round;
+                    check.LineJoin = System.Drawing.Drawing2D.LineJoin.Round;
+                    graphics.DrawLines(check, new PointF[] {
+                        new PointF(box.X + box.Width * .23f, box.Y + box.Height * .51f),
+                        new PointF(box.X + box.Width * .43f, box.Y + box.Height * .70f),
+                        new PointF(box.X + box.Width * .78f, box.Y + box.Height * .30f)
+                    });
+                }
+            }
+        } finally { graphics.Restore(state); }
+    }
+    protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e) {
+        ToolStripMenuItem menuItem = e.Item as ToolStripMenuItem;
+        if (menuItem != null && menuItem.Name == "GeminiAutoRecovery") {
+            Rectangle text = e.TextRectangle;
+            float scale = Math.Max(1f, e.Graphics.DpiX / 96f);
+            int size = Math.Max(12, Math.Min((int)Math.Round(14f * scale), menuItem.Height - 8));
+            int gap = Math.Max(6, (int)Math.Round(8f * scale));
+            int offset = size + gap;
+            RectangleF box = new RectangleF(text.Left + 1, (menuItem.Height - size) / 2f, size, size);
+            DrawAutoCheckbox(e.Graphics, box, menuItem.Checked);
+            // Keep the text origin exactly the same for both states, and use the reserved width.
+            e.TextRectangle = new Rectangle(text.X + offset, text.Y,
+                Math.Max(0, menuItem.Width - text.X - offset - 8), text.Height);
+        }
+        base.OnRenderItemText(e);
+    }
 }
 '@
             Add-Type -ReferencedAssemblies 'System.Windows.Forms.dll','System.Drawing.dll' -TypeDefinition $rendererSource -ErrorAction Stop
@@ -2180,10 +2222,18 @@ function Start-ApplyDownloadedUpdate([string]$id) {
 
 
 function Refresh-AutoCheckbox {
-    # Hide the native WinForms check gutter; show the check directly in the menu title.
+    # The dark renderer draws one fixed-size checkbox, independently of text glyphs.
     $script:autoItem.Checked = $script:autoEnabled
-    $mark = if ($script:autoEnabled) { '☑' } else { '☐' }
-    $script:autoItem.Text = $mark + '  ' + (Tr 'Автопроверка и восстановление (1 мин)' 'Auto-check and repair (1 min)')
+    $script:autoItem.Text = Tr 'Автопроверка и восстановление (1 мин)' 'Auto-check and repair (1 min)'
+    if ($script:darkMenu) {
+        $textWidth = [Windows.Forms.TextRenderer]::MeasureText($script:autoItem.Text, $script:menu.Font).Width
+        $textHeight = [Windows.Forms.TextRenderer]::MeasureText($script:autoItem.Text, $script:menu.Font).Height
+        $script:menu.MinimumSize = [Drawing.Size]::new([Math]::Max(292, ($textWidth + 3 * $textHeight + 20)), 0)
+    } else {
+        # High contrast and native fallback keep a system checkbox accessible.
+        $script:menu.ShowCheckMargin = $true
+    }
+    $script:menu.Invalidate()
 }
 function Refresh-TrayLanguage {
     $script:checkItem.Text = Tr 'Проверить соединение' 'Check connection'
@@ -2253,6 +2303,7 @@ function Show-Tray {
     $script:checkItem = Add-TrayAction (Tr 'Проверить соединение' 'Check connection')
     $script:recoverItem = Add-TrayAction (Tr 'Восстановить прокси' 'Restore proxy')
     $script:autoItem = Add-TrayAction (Tr 'Автопроверка и восстановление (1 мин)' 'Auto-check and repair (1 min)')
+    $script:autoItem.Name = 'GeminiAutoRecovery'
     $script:autoItem.CheckOnClick = $false
     $script:autoItem.Checked = $script:autoEnabled
     [void]$script:menu.Items.Add((New-Object Windows.Forms.ToolStripSeparator))

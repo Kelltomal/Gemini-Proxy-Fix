@@ -161,7 +161,8 @@ class TrayContract(unittest.TestCase):
         self.assertIn('$script:autoItem.Checked', self.s)
         self.assertIn('Auto-check and repair (1 min)', self.s)
         self.assertIn('$script:menu.ShowCheckMargin = $false',self.s)
-        self.assertNotIn('$script:menu.ShowCheckMargin = $true',self.s)
+        init=self.s.split('function Initialize-MenuStyle')[1].split('function Add-TrayLabel')[0]
+        self.assertNotIn('$script:menu.ShowCheckMargin = $true',init)
     def test_auto_timer_runs_only_when_enabled_and_no_workers(self):
         self.assertIn('$script:autoTimer.Interval = 60000',self.s)
         tick=self.s.split('$script:autoTimer.Add_Tick({')[1].split('})',1)[0]
@@ -185,9 +186,14 @@ class TrayContract(unittest.TestCase):
         self.assertIn("elseif ($action -eq 'Auto') { $result = Invoke-AutoRecovery }",self.s)
     def test_auto_checkbox_is_inline_and_refreshes_when_toggled(self):
         self.assertIn('function Refresh-AutoCheckbox',self.s)
-        self.assertIn("'☑'",self.s)
-        self.assertIn("'☐'",self.s)
-        self.assertIn('$script:autoItem.Text = $mark',self.s)
+        self.assertIn('protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)',self.s)
+        self.assertIn('GeminiAutoRecovery',self.s)
+        self.assertIn('DrawAutoCheckbox(e.Graphics, box, menuItem.Checked)',self.s)
+        self.assertIn('RectangleF box',self.s)
+        self.assertIn('e.TextRectangle = new Rectangle',self.s)
+        self.assertIn('$script:autoItem.Text = Tr',self.s)
+        self.assertNotIn("'☑'",self.s)
+        self.assertNotIn("'☐'",self.s)
         setter=self.s.split('function Set-AutoRecoveryEnabled')[1].split('function Write-RecoveryLog')[0]
         self.assertIn('Refresh-AutoCheckbox',setter)
         lang=self.s.split('function Refresh-TrayLanguage')[1].split('function Set-LanguageChoice')[0]

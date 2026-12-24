@@ -75,8 +75,8 @@ After making and testing the changes on Windows, commit your files and push a ne
 git add .
 git commit -m "Describe changes"
 git push origin main
-git tag v1.8.5
-git push origin v1.8.5
+git tag v1.8.6
+git push origin v1.8.6
 ```
 
 GitHub Actions runs the structure checks, builds the tagged release package, and publishes it as a GitHub Release. Use a new semantic version for each release. The next launch of an installed copy offers the update.
