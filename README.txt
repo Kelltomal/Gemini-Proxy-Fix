@@ -1,4 +1,13 @@
-﻿Gemini Proxy Fix 1.9.3 — Windows 11 / Windows PowerShell 5.1
+﻿Gemini Proxy Fix 2.0.0 — Windows 11 / Windows PowerShell 5.1
+
+NEW IN 2.0
+Unified dashboard, filtered events, observed outage durations, self-check,
+first-run setup, update skip, repair budget and worker watchdog.
+Optional MCP: enable from tray, copy generated config, keep key private.
+Separate repair permission; DPAPI protects key at rest. No open port.
+Docs: https://github.com/Kelltomal/Gemini-Proxy-Fix/blob/main/MCP.md
+Skill: https://github.com/Kelltomal/Gemini-Proxy-Fix/blob/main/SKILL.md
+Setup EXE offers per-user installation and removal without changing execution policy.
 
 DOWNLOAD / DOCUMENTATION
 https://github.com/Kelltomal/Gemini-Proxy-Fix

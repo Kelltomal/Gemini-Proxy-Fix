@@ -2,6 +2,7 @@ using System;
 using System.Diagnostics;
 using System.IO;
 using System.Windows.Forms;
+[assembly: System.Reflection.AssemblyVersion("2.0.0.0")]
 internal static class GeminiProxyFixLauncher {
     [STAThread]
     private static int Main() {

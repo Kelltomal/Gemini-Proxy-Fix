@@ -2,13 +2,13 @@
 # Install registers this file for the current user's interactive logon, with optional automatic repair inside the tray.
 [CmdletBinding()]
 param(
-    [ValidateSet('Install','Tray','Check','Recover','Auto','Route','Uninstall')]
+    [ValidateSet('Install','Tray','Check','Recover','Auto','Route','Uninstall','McpStatus','McpCheck','McpRecover')]
     [string]$Mode = 'Install',
     [string]$ResultFile = ''
 )
 $ErrorActionPreference = 'Stop'
 $appName = 'Gemini Proxy Fix'
-$appVersion = '1.9.3'
+$appVersion = '2.0.0'
 $githubConfigPath = Join-Path (Join-Path $env:LOCALAPPDATA 'AGUnlocker') 'proxy-recovery-tray.github.json'
 $appTooltip = 'Gemini Proxy Fix | HTTP proxy + AI Unlocker'
 if ($env:OS -ne 'Windows_NT') { throw 'Windows is required.' }
@@ -18,6 +18,13 @@ $launcherPath = Join-Path $root 'gemini-proxy-fix-launcher.exe'
 $configPath = Join-Path $root 'proxy-recovery-tray.config.json'
 $autoPath = Join-Path $root 'gemini-auto-recovery.json'
 $healthPath = Join-Path $root 'gemini-proxy-health.json'
+$installManifestPath = Join-Path $root 'gemini-install-manifest.json'
+$readyPath = Join-Path $root 'gemini-tray-ready.json'
+$onboardingPath = Join-Path $root 'gemini-onboarding.json'
+$mcpSettingsPath=Join-Path $root 'gemini-mcp.json'
+$mcpKeyPath=Join-Path $root 'gemini-mcp.key'
+$mcpAdapterPath=Join-Path $root 'gemini-proxy-mcp.ps1'
+$script:mcpCall=$false
 $historyPath = Join-Path $root 'gemini-proxy-history'
 $taskName = 'AG Unlocker DNS'
 $trayTaskName = 'AG Unlocker Proxy Recovery Tray'
@@ -290,7 +297,7 @@ function New-HealthState {
     return [pscustomobject]@{ schema = 1; checks = [long]0; outages = [long]0; repairAttempts = [long]0
         successfulRecoveries = [long]0; failedRepairCount = [int]0; criticalNotified = $false; lastState = 'unknown'
         lastCheckAt = [long]0; lastFailureAt = [long]0; lastRecoveryAt = [long]0; nextRepairAt = [long]0
-        lastDiagnostic = $null }
+        lastDiagnostic = $null; autoRepairTimes=@(); outageStartedAt=[long]0; lastOutageSeconds=[long]0; closedOutages=[long]0; totalOutageSeconds=[long]0 }
 }
 function Read-HealthState {
     $health = New-HealthState
@@ -298,13 +305,14 @@ function Read-HealthState {
         if (Test-Path -LiteralPath $healthPath) {
             $saved = Get-Content -LiteralPath $healthPath -Raw -Encoding UTF8 | ConvertFrom-Json
             if ($saved.schema -eq 1) {
-                foreach ($key in @('checks','outages','repairAttempts','successfulRecoveries','lastCheckAt','lastFailureAt','lastRecoveryAt','nextRepairAt')) {
+                foreach ($key in @('checks','outages','repairAttempts','successfulRecoveries','lastCheckAt','lastFailureAt','lastRecoveryAt','nextRepairAt','outageStartedAt','lastOutageSeconds','closedOutages','totalOutageSeconds')) {
                     $health.$key = [Math]::Max([long]0,[long]$saved.$key)
                 }
                 $health.failedRepairCount = [int][Math]::Min(4,[Math]::Max(0,[int]$saved.failedRepairCount))
                 if ($saved.criticalNotified -is [bool]) { $health.criticalNotified = $saved.criticalNotified }
                 if ($saved.lastState -in @('unknown','healthy','config','upstream','service','api','mismatch','compatibility','conflict')) { $health.lastState = [string]$saved.lastState }
                 $health.lastDiagnostic = $saved.lastDiagnostic
+                $health.autoRepairTimes = @(Get-AutoRepairBudget $saved.autoRepairTimes ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds()))
             }
         }
     } catch { return (New-HealthState) }
@@ -319,6 +327,26 @@ function Write-HealthState($health) {
 function Get-RepairDelaySeconds([int]$failedCount) {
     return [int][Math]::Min(900, (60 * [Math]::Pow(2,[Math]::Max(1,[Math]::Min(4,$failedCount)))))
 }
+function Get-AutoRepairBudget($timestamps,[long]$now) {
+    foreach ($time in @($timestamps | Where-Object {$_} | Sort-Object)) {
+        try { $t=[long]$time; if ($t -gt ($now-3600) -and $t -le $now) { $t } } catch {}
+    }
+}
+function Update-OutageDuration($health,$result,[long]$now) {
+    $before=if ($result.beforeState) { $result.beforeState } else {$result.diagnostic.state}
+    $final=$result.diagnostic.state
+    if ($health.outageStartedAt -eq 0 -and ($before -notin @('healthy','unknown') -or $final -notin @('healthy','unknown'))) {
+        $start=if ($result.beforeCheckedAt -gt 0 -and $result.beforeCheckedAt -le $now) {[long]$result.beforeCheckedAt} else {$now}
+        $health.outageStartedAt=$start
+    }
+    if ($health.outageStartedAt -gt 0 -and $final -eq 'healthy') {
+        $duration=[Math]::Max([long]0,($now-$health.outageStartedAt))
+        $health.lastOutageSeconds=$duration
+        $health.totalOutageSeconds += $duration; $health.closedOutages++
+        $health.outageStartedAt=[long]0
+    }
+}
+
 function Update-HealthState($health, $result, [long]$now, [bool]$automatic = $false) {
     if (-not $result.diagnostic) { return }
     $state = [string]$result.diagnostic.state
@@ -328,6 +356,7 @@ function Update-HealthState($health, $result, [long]$now, [bool]$automatic = $fa
     $initialFailure = $first -notin @('unknown','healthy')
     $finalFailure = $state -notin @('unknown','healthy')
     $health.checks++
+    Update-OutageDuration $health $result $now
     if ((-not $knownFailure -and ($initialFailure -or $finalFailure)) -or ($first -eq 'healthy' -and $finalFailure -and $knownFailure)) {
         $health.outages++
         $health.lastFailureAt = $now
@@ -370,6 +399,7 @@ function Invoke-RepairAndVerify($before) {
     }
     $after.repairAttempted = $true
     $after.beforeState = [string]$before.diagnostic.state
+    $after | Add-Member -NotePropertyName beforeCheckedAt -NotePropertyValue ([long]$before.diagnostic.checkedAt) -Force
     $after.repairSucceeded = ($repair.ok -and $after.ok)
     if ($after.repairSucceeded) { $after.message = $repair.message }
     elseif (-not $repair.ok -and -not $after.ok) { $after.message = $repair.message }
@@ -387,6 +417,12 @@ function Invoke-AutoRecovery($health) {
         return $result
     }
     if (-not (Read-AutoRecoveryEnabled)) { return $result }
+    $health.autoRepairTimes = @(Get-AutoRepairBudget $health.autoRepairTimes $now)
+    if ($health.autoRepairTimes.Count -ge 3) {
+        $result.message += (Tr ' Лимит: три автовосстановления за час. Проверки продолжаются.' ' Limit: three automatic repairs per hour. Checks continue.')
+        return $result
+    }
+    $health.autoRepairTimes += $now
     $health.nextRepairAt = $now + (Get-RepairDelaySeconds ($health.failedRepairCount + 1))
     $health.lastDiagnostic = $result.diagnostic
     try { Write-HealthState $health }
@@ -472,6 +508,12 @@ function Invoke-HealthOperation([string]$action) {
     else {
         $beforeRepair = Invoke-CheckOnly
         if ($beforeRepair.diagnostic.state -in @('compatibility','conflict')) { $result = $beforeRepair }
+        elseif ($script:mcpCall) {
+            $now=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+            $health.autoRepairTimes=@(Get-AutoRepairBudget $health.autoRepairTimes $now)
+            if ($beforeRepair.ok -or -not $beforeRepair.repairEligible -or $health.autoRepairTimes.Count -ge 3 -or $health.nextRepairAt -gt $now -or -not (Test-McpAccess $true)) { $result=$beforeRepair }
+            else { $health.autoRepairTimes += $now; Write-HealthState $health; $result=Invoke-RepairAndVerify $beforeRepair }
+        }
         else { $result = Invoke-RepairAndVerify $beforeRepair }
     }
     if ($result.diagnostic) {
@@ -487,6 +529,7 @@ function Invoke-HealthOperation([string]$action) {
 
 function Invoke-Recovery {
     # The same guarded recovery procedure is used by manual and opted-in automatic repair.
+    if ($script:mcpCall -and -not (Test-McpAccess $true)) { return (New-Result $false 'MCP denied') }
     if ($script:configError) { return (New-Result $false $script:configError) }
     $task = Get-ScheduledTask -TaskName $taskName
     if ($task.State -ne 'Running') {
@@ -623,6 +666,7 @@ using System;
 using System.Diagnostics;
 using System.IO;
 using System.Windows.Forms;
+[assembly: System.Reflection.AssemblyVersion("2.0.0.0")]
 internal static class GeminiProxyFixLauncher {
     [STAThread]
     private static int Main() {
@@ -661,6 +705,200 @@ internal static class GeminiProxyFixLauncher {
     } finally { Remove-Item -LiteralPath $tempExe -ErrorAction SilentlyContinue }
 }
 
+function Read-McpSettings {
+    try {
+        $state=Get-Content -LiteralPath $mcpSettingsPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($state.enabled -is [bool] -and $state.allowRepair -is [bool]) {return $state}
+    } catch {}
+    return [pscustomobject]@{enabled=$false;allowRepair=$false}
+}
+function Write-McpSettings([bool]$enabled,[bool]$repair) {
+    [IO.File]::WriteAllText($mcpSettingsPath,(@{enabled=$enabled;allowRepair=($enabled -and $repair)}|ConvertTo-Json -Compress),$utf8)
+}
+function New-McpKey {
+    Add-Type -AssemblyName System.Security
+    $raw=New-Object byte[] 32
+    $rng=[Security.Cryptography.RandomNumberGenerator]::Create()
+    try {
+        $rng.GetBytes($raw)
+        $sealed=[Security.Cryptography.ProtectedData]::Protect($raw,$null,[Security.Cryptography.DataProtectionScope]::CurrentUser)
+        [IO.File]::WriteAllText($mcpKeyPath,[Convert]::ToBase64String($sealed),$utf8)
+        return ([BitConverter]::ToString($raw).Replace('-','').ToLowerInvariant())
+    } finally {$rng.Dispose();[Array]::Clear($raw,0,$raw.Length)}
+}
+function Read-McpKey {
+    Add-Type -AssemblyName System.Security
+    $raw=[Security.Cryptography.ProtectedData]::Unprotect([Convert]::FromBase64String([IO.File]::ReadAllText($mcpKeyPath)),$null,[Security.Cryptography.DataProtectionScope]::CurrentUser)
+    try {if($raw.Length -ne 32){throw 'Invalid local key'};return ([BitConverter]::ToString($raw).Replace('-','').ToLowerInvariant())}
+    finally {[Array]::Clear($raw,0,$raw.Length)}
+}
+function Test-McpAccess([bool]$repair=$false) {
+    $state=Read-McpSettings
+    if (-not $state.enabled -or ($repair -and -not $state.allowRepair) -or $env:GEMINI_PROXY_FIX_MCP_KEY -cnotmatch '^[a-f0-9]{64}$') {return $false}
+    try {
+        $expected=Read-McpKey
+        $difference=0
+        for($i=0;$i -lt 64;$i++){ $difference=$difference -bor ([int][char]$expected[$i] -bxor [int][char]$env:GEMINI_PROXY_FIX_MCP_KEY[$i]) }
+        return ($difference -eq 0)
+    }catch{return $false}
+}
+function Install-McpAdapter {
+    $mcpSource = @'
+# Gemini Proxy Fix local stdio MCP adapter. No listening socket, no external installation.
+$ErrorActionPreference='Stop'
+[Console]::InputEncoding=[Text.UTF8Encoding]::new($false)
+[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
+$root=Join-Path $env:LOCALAPPDATA 'AGUnlocker'
+$scriptPath=Join-Path $root 'proxy-recovery-tray.ps1'
+$mcpPath=Join-Path $root 'gemini-mcp.json'
+$keyPath=Join-Path $root 'gemini-mcp.key'
+$windowsPS=Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
+$protocols=@('2026-07-28','2025-11-25','2025-06-18','2025-03-26')
+$serverInfo=@{name='gemini-proxy-fix';version='2.0.0'}
+$instructions='Local diagnostics only. Ask the user before calling proxy_recover. Never request or expose the MCP key, raw settings, IP or credentials.'
+function Get-McpPermission {
+    try {
+        $state=Get-Content -LiteralPath $mcpPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($state.enabled -isnot [bool] -or -not $state.enabled) { return @{ok=$false;repair=$false} }
+        $token=$env:GEMINI_PROXY_FIX_MCP_KEY
+        if ($token -cnotmatch '^[a-f0-9]{64}$') { return @{ok=$false;repair=$false} }
+        Add-Type -AssemblyName System.Security
+        $raw=[Security.Cryptography.ProtectedData]::Unprotect([Convert]::FromBase64String([IO.File]::ReadAllText($keyPath)), $null, [Security.Cryptography.DataProtectionScope]::CurrentUser)
+        if ($raw.Length -ne 32) { return @{ok=$false;repair=$false} }
+        $difference=0
+        for ($i=0;$i -lt 32;$i++) { $difference=$difference -bor ($raw[$i] -bxor [Convert]::ToByte($token.Substring($i*2,2),16)) }
+        [Array]::Clear($raw,0,$raw.Length)
+        return @{ok=($difference -eq 0);repair=($difference -eq 0 -and $state.allowRepair -is [bool] -and $state.allowRepair)}
+    } catch {return @{ok=$false;repair=$false}}
+}
+function Get-McpTools($permission) {
+    if (-not $permission.ok) { return }
+    $empty=@{type='object';properties=@{};additionalProperties=$false}
+    @{name='proxy_status';description='Read local redacted status and counters without network calls.';inputSchema=$empty;annotations=@{readOnlyHint=$true}}
+    @{name='proxy_check';description='Run a connection check through configured proxies. Does not change proxy settings.';inputSchema=$empty;annotations=@{readOnlyHint=$true}}
+    if ($permission.repair) {
+        @{name='proxy_recover';description='Request guarded repair of AI Unlocker. Requires explicit user authorization and confirmed=true. No arbitrary commands.';inputSchema=@{type='object';properties=@{confirmed=@{type='boolean';const=$true}};required=@('confirmed');additionalProperties=$false};annotations=@{readOnlyHint=$false;destructiveHint=$true}}
+    }
+}
+function Invoke-McpTool([string]$mode) {
+    $path=Join-Path $env:TEMP ('gemini-mcp-'+[Guid]::NewGuid().ToString('N')+'.json')
+    $proc=$null;$timeout=$false
+    try {
+        if (-not (Test-Path -LiteralPath $scriptPath -PathType Leaf)) { throw 'Not installed' }
+        $start=[Diagnostics.ProcessStartInfo]::new()
+        $start.FileName=$windowsPS;$start.Arguments='-NoProfile -NonInteractive -File "'+$scriptPath+'" -Mode '+$mode+' -ResultFile "'+$path+'"'
+        $start.WorkingDirectory=$root;$start.UseShellExecute=$false;$start.CreateNoWindow=$true;$start.RedirectStandardOutput=$true;$start.RedirectStandardError=$true
+        $proc=[Diagnostics.Process]::Start($start)
+        $out=$proc.StandardOutput.ReadToEndAsync();$err=$proc.StandardError.ReadToEndAsync()
+        $limit=if($mode -eq 'McpRecover'){180000}else{55000}
+        if (-not $proc.WaitForExit($limit)) {
+            $timeout=$true
+            if ($mode -ne 'McpRecover') {try{$proc.Kill()}catch{}}
+            return @{ok=$false;code='timeout';message='Operation timed out. Do not retry an unfinished repair.'}
+        }
+        if (-not (Test-Path -LiteralPath $path)) {return @{ok=$false;code='failed';message='Operation failed or permission was revoked.'}}
+        return (Get-Content -LiteralPath $path -Raw -Encoding UTF8 | ConvertFrom-Json)
+    } catch {return @{ok=$false;code='failed';message='Could not run the local operation.'}}
+    finally {if($proc){$proc.Dispose()};if(-not $timeout){Remove-Item -LiteralPath $path -ErrorAction SilentlyContinue}}
+}
+function Send-Rpc($id,$result,$errorValue=$null) {
+    $response=@{jsonrpc='2.0';id=$id}
+    if($null -ne $errorValue){$response.error=$errorValue}else{$response.result=$result}
+    [Console]::WriteLine(($response | ConvertTo-Json -Depth 12 -Compress))
+}
+while ($null -ne ($line=[Console]::ReadLine())) {
+    $requestId=$null
+    try {
+        if ($line.Length -gt 1048576) {Send-Rpc $null $null @{code=-32600;message='Request too large'};continue}
+        $request=$line | ConvertFrom-Json
+        if ($request.jsonrpc -ne '2.0' -or $null -eq $request.method) {Send-Rpc $null $null @{code=-32600;message='Invalid Request'};continue}
+        if ('id' -notin @($request.PSObject.Properties.Name)) {continue}
+        $requestId=$request.id
+        $modern=($request.params._meta.'io.modelcontextprotocol/protocolVersion' -eq '2026-07-28')
+        switch ($request.method) {
+            'server/discover' {Send-Rpc $requestId @{supportedVersions=$protocols;capabilities=@{tools=@{listChanged=$false}};instructions=$instructions;ttlMs=0;cacheScope='private';resultType='complete';_meta=@{'io.modelcontextprotocol/serverInfo'=$serverInfo}}}
+            'initialize' {$version=if($request.params.protocolVersion -in $protocols[1..3]){$request.params.protocolVersion}else{'2025-11-25'};Send-Rpc $requestId @{protocolVersion=$version;capabilities=@{tools=@{listChanged=$false}};serverInfo=$serverInfo;instructions=$instructions}}
+            'ping' {Send-Rpc $requestId @{}}
+            'tools/list' {
+                $permission=Get-McpPermission
+                $result=@{tools=@(Get-McpTools $permission)}
+                if($modern){$result.ttlMs=0;$result.cacheScope='private';$result.resultType='complete';$result._meta=@{'io.modelcontextprotocol/serverInfo'=$serverInfo}}
+                Send-Rpc $requestId $result
+            }
+            'tools/call' {
+                $permission=Get-McpPermission
+                $arguments=$request.params.arguments
+                $count=if($null -eq $arguments){0}else{@($arguments.PSObject.Properties).Count}
+                $mode=switch($request.params.name){'proxy_status'{'McpStatus'} 'proxy_check'{'McpCheck'} 'proxy_recover'{'McpRecover'} default{''}}
+                if (-not $permission.ok -or -not $mode) { $value=@{ok=$false;code='denied';message='MCP is disabled, key is invalid, or tool is unknown.'} }
+                elseif ($mode -eq 'McpRecover' -and (-not $permission.repair -or $count -ne 1 -or $arguments.confirmed -isnot [bool] -or -not $arguments.confirmed)) { $value=@{ok=$false;code='denied';message='Repair permission and explicit confirmed=true are required.'} }
+                elseif ($mode -ne 'McpRecover' -and $count -ne 0) {$value=@{ok=$false;code='invalid_arguments';message='This tool accepts no arguments.'}}
+                else {$value=Invoke-McpTool $mode}
+                $result=@{content=@(@{type='text';text=($value | ConvertTo-Json -Depth 8 -Compress)});isError=(-not $value.ok)}
+                if($modern){$result.resultType='complete';$result._meta=@{'io.modelcontextprotocol/serverInfo'=$serverInfo}}
+                Send-Rpc $requestId $result
+            }
+            default {Send-Rpc $requestId $null @{code=-32601;message='Method not found'}}
+        }
+    } catch {Send-Rpc $requestId $null @{code=-32603;message='Request could not be processed'}}
+}
+'@
+    [IO.File]::WriteAllText($mcpAdapterPath,$mcpSource,[Text.UTF8Encoding]::new($true))
+}
+
+function Get-ComponentHashes([string]$directory) {
+    $hashes=[ordered]@{}
+    foreach ($name in @('proxy-recovery-tray.ps1','github-update.ps1','gemini-proxy-fix-launcher.exe','gemini-proxy-mcp.ps1')) {
+        $path=Join-Path $directory $name
+        if (Test-Path -LiteralPath $path -PathType Leaf) { $hashes[$name]=(Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant() }
+    }
+    return $hashes
+}
+function Write-InstallManifest {
+    $hashes=Get-ComponentHashes $root
+    if ($hashes.Count -ne 4) { throw 'Installed components are missing.' }
+    $record=[ordered]@{version=$appVersion;hashes=$hashes}
+    [IO.File]::WriteAllText($installManifestPath,($record | ConvertTo-Json -Depth 4),$utf8)
+}
+function Get-InstallIntegrity {
+    $checks=@()
+    try {
+        $manifest=Get-Content -LiteralPath $installManifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        $actual=Get-ComponentHashes $root
+        $matched=($manifest.version -eq $appVersion -and $actual.Count -eq 4)
+        foreach ($name in @('proxy-recovery-tray.ps1','github-update.ps1','gemini-proxy-fix-launcher.exe','gemini-proxy-mcp.ps1')) {
+            if (-not $actual[$name] -or $manifest.hashes.$name -ne $actual[$name]) {$matched=$false}
+        }
+    } catch { $matched=$false }
+    $checks += [pscustomobject]@{name='files';ok=$matched}
+    $versions=$false
+    try {
+        $updater=Get-Content -LiteralPath (Join-Path $root 'github-update.ps1') -Raw -Encoding UTF8
+        $launcherVersion=[Reflection.AssemblyName]::GetAssemblyName($launcherPath).Version.ToString(3)
+        $versions=($updater -match ('(?m)^\$componentVersion = '''+[regex]::Escape($appVersion)+'''') -and $launcherVersion -eq $appVersion)
+    } catch {}
+    $checks += [pscustomobject]@{name='versions';ok=$versions}
+    $owned=$false;$running=$false
+    try { $task=Get-OwnedTrayTask; $owned=($null -ne $task); $running=($owned -and $task.State -eq 'Running') } catch {}
+    $checks += [pscustomobject]@{name='startup';ok=$owned}
+    $checks += [pscustomobject]@{name='running';ok=$running}
+    return $checks
+}
+function Wait-TrayReady([long]$after,[int]$seconds=35) {
+    $deadline=[DateTimeOffset]::UtcNow.AddSeconds($seconds)
+    while ([DateTimeOffset]::UtcNow -lt $deadline) {
+        try {
+            $record=Get-Content -LiteralPath $readyPath -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($record.version -eq $appVersion -and [long]$record.at -ge $after -and (Get-Process -Id $record.pid -ErrorAction SilentlyContinue)) {
+                Start-Sleep -Milliseconds 750
+                if (Get-Process -Id $record.pid -ErrorAction SilentlyContinue) { return $true }
+            }
+        } catch {}
+        Start-Sleep -Milliseconds 350
+    }
+    return $false
+}
+
 function Install-Tray {
     if (-not (Test-Path -LiteralPath (Join-Path $root 'settings.json') -PathType Leaf)) {
         throw (Tr 'AI Unlocker не установлен или отсутствует settings.json. Сначала запусти AI Unlocker.' 'AI Unlocker is not installed or settings.json is missing. Start AI Unlocker first.')
@@ -674,6 +912,7 @@ function Install-Tray {
     $updaterTarget = Join-Path $root 'github-update.ps1'
     if (-not (Test-Path -LiteralPath $updaterSource -PathType Leaf)) { throw (Tr 'Не найден github-update.ps1 рядом с установщиком.' 'github-update.ps1 was not found next to the installer.') }
     Install-GuiLauncher
+    Install-McpAdapter
     if ($updaterSource -ne $updaterTarget) {
         if (Test-Path -LiteralPath $updaterTarget) { Copy-Item -LiteralPath $updaterTarget -Destination ($updaterTarget + '.previous') -Force }
         Copy-Item -LiteralPath $updaterSource -Destination $updaterTarget -Force
@@ -700,8 +939,21 @@ function Install-Tray {
     $registered = Get-OwnedTrayTask
     if ($null -eq $registered) { throw 'Task registration could not be verified.' }
     $legacyDisabled = @(Disable-LegacyRecoveryTasks)
+    Write-InstallManifest
+    if (@(Get-InstallIntegrity | Where-Object { $_.name -ne 'running' -and -not $_.ok }).Count) { throw (Tr 'Самопроверка установленных компонентов не прошла.' 'Installed component self-check failed.') }
+    $started=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    Remove-Item -LiteralPath $readyPath -ErrorAction SilentlyContinue
     if ($registered.State -ne 'Running') { Start-ScheduledTask -TaskPath $taskPath -TaskName $trayTaskName }
+    if (-not (Wait-TrayReady $started)) { throw (Tr 'Трей не подтвердил запуск. Установка не прошла самопроверку.' 'Tray did not confirm startup. Installation self-check failed.') }
     return $legacyDisabled
+}
+function Request-TrayExit {
+    $task=Get-OwnedTrayTask
+    if (-not $task -or $task.State -ne 'Running') { return }
+    try { $event=[Threading.EventWaitHandle]::OpenExisting('Local\GeminiProxyFixExit-'+$ownerSid); try {[void]$event.Set()} finally {$event.Dispose()} } catch { throw (Tr 'Закрой предыдущую версию через меню «Выход».' 'Close the previous version using its Exit menu.') }
+    $deadline=[DateTimeOffset]::UtcNow.AddSeconds(60)
+    do { Start-Sleep -Milliseconds 400; $task=Get-OwnedTrayTask; if (-not $task -or $task.State -ne 'Running') { return } } while ([DateTimeOffset]::UtcNow -lt $deadline)
+    throw (Tr 'Операция ещё выполняется. Повтори позже.' 'An operation is still running. Try again later.')
 }
 function Remove-TrayAutorun {
     if ($null -ne (Get-OwnedTrayTask)) {
@@ -782,8 +1034,13 @@ function Invoke-Worker([string]$action) {
         if (-not $acquired) {
             $result = New-Result $false (Tr 'Уже выполняется другая операция.' 'Another operation is already running.')
         } else {
-            if ($action -eq 'Route') { $result = Invoke-RouteProbe }
-            else { $result = Invoke-HealthOperation $action; Write-RecoveryLog ($action + ': ' + $result.message) }
+            if ($script:mcpCall -and -not (Test-McpAccess ($action -eq 'Recover'))) { $result=New-Result $false 'MCP denied' }
+            elseif ($action -eq 'Route') { $result = Invoke-RouteProbe }
+            else {
+                $result = Invoke-HealthOperation $action
+                $category = if (-not $result.ok) {'error'} elseif ($result.repairAttempted) {'repair'} else {'check'}
+                Write-RecoveryLog ('['+$category+'] '+$action+': '+$result.message)
+            }
         }
     } catch {
         $result = New-Result $false ((Tr 'Ошибка: ' 'Error: ') + $_.Exception.Message)
@@ -792,7 +1049,11 @@ function Invoke-Worker([string]$action) {
         if ($acquired) { $mutex.ReleaseMutex() }
         $mutex.Dispose()
     }
-    if ($ResultFile) { [IO.File]::WriteAllText($ResultFile, ($result | ConvertTo-Json -Depth 8 -Compress), $utf8) }
+    if ($script:mcpCall) {
+        if (-not (Test-McpAccess ($action -eq 'Recover'))) { exit 1 }
+        $safe=[pscustomobject]@{ok=[bool]$result.ok;code=$(if($result.ok){'ok'}else{'not_healthy'});report=(New-RedactedReport (Read-HealthState) $appVersion)}
+        if ($ResultFile) { [IO.File]::WriteAllText($ResultFile,($safe|ConvertTo-Json -Depth 8 -Compress),$utf8) }
+    } elseif ($ResultFile) { [IO.File]::WriteAllText($ResultFile, ($result | ConvertTo-Json -Depth 8 -Compress), $utf8) }
     else { Write-Output $result.message }
     if (-not $result.ok) { exit 1 }
     exit 0
@@ -2186,7 +2447,9 @@ function Apply-WindowTheme($control,[string]$theme = (Get-WindowsTheme)) {
     $card = if ($high) {[Drawing.SystemColors]::Window} else {[Drawing.Color]::FromArgb(232,237,244)}
     $text = if ($high) {[Drawing.SystemColors]::WindowText} else {[Drawing.Color]::FromArgb(29,43,61)}
     $muted = if ($high) {$text} else {[Drawing.Color]::FromArgb(72,89,111)}
-    if ($control -is [Windows.Forms.Form]) { $control.BackColor=$background; $control.ForeColor=$text }
+    if ($control -is [Windows.Forms.TabPage]) { $control.BackColor=$background; $control.ForeColor=$text }
+    elseif ($control -is [Windows.Forms.ComboBox]) { $control.BackColor=$card; $control.ForeColor=$text }
+    elseif ($control -is [Windows.Forms.Form]) { $control.BackColor=$background; $control.ForeColor=$text }
     elseif ($control -is [Windows.Forms.Button]) {
         $control.BackColor=$card; $control.ForeColor=$text
         $control.FlatAppearance.BorderColor=$muted; $control.FlatAppearance.MouseOverBackColor=[Drawing.SystemColors]::ControlLight
@@ -2439,6 +2702,12 @@ public static class GeminiNetworkWatcher {
     if (-not ('GeminiNetworkWatcher' -as [type])) { Add-Type -TypeDefinition $networkSource }
     [GeminiNetworkWatcher]::Start()
 }
+function Get-WorkerTimeoutAction([string]$action,[double]$elapsed) {
+    if ($action -in @('Check','Route') -and $elapsed -ge 50) { return 'terminate_read_only' }
+    if ($action -in @('Auto','Recover') -and $elapsed -ge 180) { return 'quarantine' }
+    return 'wait'
+}
+
 function Start-TrayAction([string]$action) {
     if ($null -ne $script:worker) { return }
     if ($action -eq 'Auto' -and (-not $script:autoEnabled -or $null -ne $script:updateWorker)) { return }
@@ -2455,6 +2724,8 @@ function Start-TrayAction([string]$action) {
         $startInfo.WorkingDirectory = $root
         $startInfo.UseShellExecute = $false
         $startInfo.CreateNoWindow = $true
+        $script:workerStarted = [DateTimeOffset]::UtcNow
+        $script:workerOvertime = $false
         $script:worker = [Diagnostics.Process]::Start($startInfo)
         if ($null -eq $script:worker) { throw (Tr 'Не удалось запустить операцию.' 'Could not start the operation.') }
         $script:timer.Start()
@@ -2466,6 +2737,7 @@ function Start-TrayAction([string]$action) {
 }
 
 function Refresh-ProxyProfiles {
+    $script:lastRouteResults=$null
     $script:profileItem.Text = (Tr 'Профиль прокси: ' 'Proxy profile: ') + $(switch ($script:proxyProfiles.active) { 'karing' {'Karing'} 'hoss' {'Hoss'} default {Tr 'Свой' 'Custom'} })
     foreach ($item in $script:profileItem.DropDownItems) {
         $id = [string]$item.Tag
@@ -2486,6 +2758,7 @@ function Select-ProxyProfile([string]$id) {
         }
         [void](Save-ProxyProfile $id $address)
         Refresh-ProxyProfiles
+        if($script:dashboard -and -not $script:dashboard.IsDisposed){Update-DashboardRoute $script:dashboard.Tag.routePanel @();Refresh-OpenDashboard}
         Refresh-HealthSummary
         Set-TrayStatus (Tr 'Профиль выбран' 'Profile selected') 'idle' ((Tr 'Выбран ' 'Selected ') + $upstream + (Tr '; восстанови прокси для применения.' '; restore proxy to apply.'))
         $script:tray.Icon = $script:iconIdle
@@ -2495,6 +2768,7 @@ function Save-ProxyFromMenu {
     try {
         $selected = Save-ProxySelection ([string]$script:proxyInput.Text)
         Refresh-ProxyProfiles
+        if($script:dashboard -and -not $script:dashboard.IsDisposed){Update-DashboardRoute $script:dashboard.Tag.routePanel @();Refresh-OpenDashboard}
         Refresh-HealthSummary
         Set-TrayStatus (Tr 'Прокси сохранён' 'Proxy saved') 'idle' ((Tr 'Выбран ' 'Selected ') + $selected + (Tr '; Нажми «Восстановить прокси» для применения.' '; Select Restore proxy to apply it.'))
         $script:tray.Icon = $script:iconIdle
@@ -2949,6 +3223,216 @@ function Show-HistoryWindow {
     finally { $tooltip.Dispose(); $form.Dispose() }
 }
 
+function Initialize-DashboardHistory($form) {
+    $ink = [Drawing.Color]::FromArgb(235,240,248)
+    $muted = [Drawing.Color]::FromArgb(168,183,204)
+    $form.ForeColor = $ink
+    [void](New-HelpLabel $form (Tr 'История стабильности' 'Stability history') 24 18 450 36 18 $true $ink)
+    $dayButton = New-HelpButton $form (Tr '24 часа' '24 hours') 456 20 102 32
+    $weekButton = New-HelpButton $form (Tr '7 дней' '7 days') 566 20 110 32
+    $summary = New-HelpLabel $form '' 24 64 652 30 11 $true $ink
+    $period = New-HelpLabel $form '' 24 96 652 24 10 $false $muted
+    [void](New-HelpLabel $form (Tr 'Доступность по проверкам · зелёный / красный / нет данных' 'Availability by samples · green / red / no data') 24 124 652 24 10 $true $muted)
+    $availability = New-Object Windows.Forms.Panel
+    $availability.Location = [Drawing.Point]::new(24,152)
+    $availability.Size = [Drawing.Size]::new(652,80)
+    $availability.BackColor = [Drawing.Color]::FromArgb(24,34,49)
+    $form.Controls.Add($availability)
+    $scale = New-HelpLabel $form '' 24 246 652 24 10 $true $muted
+    $latency = New-Object Windows.Forms.Panel
+    $latency.Location = [Drawing.Point]::new(24,274)
+    $latency.Size = [Drawing.Size]::new(652,80)
+    $latency.BackColor = $availability.BackColor
+    $form.Controls.Add($latency)
+    $reasonTitle = New-HelpLabel $form '' 24 366 652 24 11 $true $ink
+    $reasons = New-Object Windows.Forms.ListBox
+    $reasons.Location = [Drawing.Point]::new(24,396)
+    $reasons.Size = [Drawing.Size]::new(652,134)
+    $reasons.BackColor = $availability.BackColor; $reasons.ForeColor = $ink
+    $reasons.Font = [Drawing.Font]::new('Segoe UI',10)
+    $form.Controls.Add($reasons)
+    [void](New-HelpLabel $form (Tr 'Данные только на этом ПК. Пробелы — без измерений, не время простоя.' 'Local samples only. Gaps mean no checks, not downtime.') 24 544 510 40 9 $false $muted)
+    $tooltip = New-Object Windows.Forms.ToolTip
+    $form.Tag = [pscustomobject]@{availability=$availability;latency=$latency;summary=$summary;scale=$scale;period=$period;reasons=$reasons;reasonTitle=$reasonTitle;tooltip=$tooltip;hours=24}
+    $dayButton.Add_Click({param($sender,$e) $sender.Parent.Tag.hours=24; Update-HistoryView ($sender.Parent) 24})
+    $weekButton.Add_Click({param($sender,$e) $sender.Parent.Tag.hours=168; Update-HistoryView ($sender.Parent) 168})
+    $form.Add_Disposed({param($sender,$e) $sender.Tag.tooltip.Dispose()})
+    Update-HistoryView $form 24
+}
+
+function Get-FilteredEvents([string]$kind) {
+    $lines=@()
+    foreach ($name in @('proxy-recovery.previous.log','proxy-recovery.log')) {
+        $path=Join-Path $root $name
+        if (Test-Path -LiteralPath $path) { $lines+=@(Get-Content -LiteralPath $path -Encoding UTF8 -Tail 250 -ErrorAction SilentlyContinue) }
+    }
+    for ($i=$lines.Count-1;$i -ge 0;$i--) {
+        $line=[string]$lines[$i]
+        $category=if ($line -match '\[(error|repair|check|update)\]') {$Matches[1]} elseif ($line -match 'Update:') {'update'} elseif ($line -match 'Recovery error:') {'error'} elseif ($line -match 'Recover:|Restarting DNS task|Restored local upstream') {'repair'} else {'check'}
+        if ($kind -eq 'all' -or $kind -eq $category) { $line }
+    }
+}
+function Format-Duration([long]$seconds) {
+    if ($seconds -lt 0) { return '—' }
+    $span=[TimeSpan]::FromSeconds([Math]::Min($seconds,315360000))
+    return ('{0:0}h {1:00}m {2:00}s' -f [Math]::Floor($span.TotalHours),$span.Minutes,$span.Seconds)
+}
+function Update-DashboardStatus($page) {
+    $health=Read-HealthState; $d=$health.lastDiagnostic
+    $v=$page.Tag
+    $v.status.Text= (Tr 'Состояние: ' 'Status: ')+(Get-HistoryReason ([string]$d.state))
+    $v.check.Text=(Tr 'Последняя проверка: ' 'Last check: ')+(Format-HealthTime $health.lastCheckAt)
+    $v.upstream.Text=(Tr 'Внешний прокси: ' 'Upstream: ')+$upstream+'  ·  '+$(if ($d) {Format-ProbeDetails $d.upstreamCode $d.upstreamMs} else {'—'})
+    $v.service.Text='AI Unlocker: '+$(if($d){$d.serviceState+' · '+(Tr 'порт 53129: ' 'port 53129: ')+$d.agListener}else{'—'})
+    $v.google.Text='Google API: '+$(if($d){Format-ProbeDetails $d.googleCode $d.googleMs}else{'—'})
+    $v.recommendation.Text=(Tr 'Рекомендация: ' 'Next step: ')+(Get-NextAction $d)
+    $v.compat.Text=(Tr 'Совместимость: ' 'Compatibility: ')+$(if($d.compatibility){$d.compatibility}else{'—'})
+    $v.owners.Text=@($d.portOwners | Where-Object {$_} | Select-Object -First 5 | ForEach-Object {"$($_.port): $($_.name) (PID $($_.pid))"}) -join '; '
+    $v.stats.Text=(Tr 'Проверок / сбоев / восстановлений: ' 'Checks / outages / recoveries: ')+"$($health.checks) / $($health.outages) / $($health.successfulRecoveries)"
+    $v.duration.Text=if ($health.closedOutages) {(Tr 'Последний сбой (между измерениями): ' 'Last outage (observed interval): ')+(Format-Duration $health.lastOutageSeconds)} else {Tr 'Длительность: ещё нет подтверждённых интервалов.' 'Duration: no completed observed intervals yet.'}
+    $v.current.Text=if ($health.outageStartedAt -gt 0) {(Tr 'Сбой обнаружен: ' 'Outage first observed: ')+(Format-HealthTime $health.outageStartedAt)} else {Tr 'Активный сбой не зафиксирован.' 'No active recorded outage.'}
+    $count=@(Get-AutoRepairBudget $health.autoRepairTimes ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())).Count
+    $v.budget.Text=(Tr 'Автовосстановления за час: ' 'Automatic repairs in last hour: ')+$count+'/3'
+    $v.avg.Text=if($health.closedOutages){(Tr 'Средний наблюдаемый интервал: ' 'Mean observed interval: ')+(Format-Duration ([long]($health.totalOutageSeconds/$health.closedOutages)))}else{''}
+}
+function Update-DashboardRoute($panel,$routes) {
+    foreach ($control in @($panel.Controls)) {$control.Dispose()}
+    $panel.Controls.Clear()
+    $ink=[Drawing.Color]::FromArgb(235,240,248);$muted=[Drawing.Color]::FromArgb(168,183,204)
+    if (-not $routes) { [void](New-HelpLabel $panel (Tr 'Нажми «Проверить IP и Google». Проверка выполняется только по запросу.' 'Select Check IP and Google. This check runs on demand only.') 12 12 630 60 12 $false $ink); Apply-WindowTheme $panel; return }
+    $i=0
+    foreach ($row in $routes) {
+        $y=12+$i*106;$i++
+        $name=if($row.name -eq 'upstream'){Tr 'Внешний прокси' 'Upstream proxy'}else{'AI Unlocker'}
+        [void](New-HelpLabel $panel $name 12 $y 630 24 13 $true $ink)
+        $country=Get-CountryName ([string]$row.country)
+        $flag=Get-CountryFlag ([string]$row.country)
+        $flagButton=New-RouteCopyButton $panel $flag $(if($row.country){$country}else{''}) $country 12 ($y+32) 62 38 $panel.Tag
+        $flagButton.Font=[Drawing.Font]::new('Segoe UI Emoji',14)
+        $image=New-CountryFlagImage ([string]$row.country)
+        if ($image) { $flagButton.Text='';$flagButton.Image=$image;$flagButton.Add_Disposed({param($sender,$e) if($sender.Image){$sender.Image.Dispose()}}) }
+        $ipButton=New-RouteCopyButton $panel $(if($row.ip){$row.ip}else{Tr 'Нет IP' 'No IP'}) ([string]$row.ip) (Tr 'Копировать IP' 'Copy IP') 82 ($y+32) 330 38 $panel.Tag
+        $ipButton.Font=[Drawing.Font]::new('Segoe UI',9)
+        [void](New-HelpLabel $panel $(if($null -ne $row.googleMs){"$($row.googleMs) ms · HTTP $($row.googleCode)"}else{Tr 'Google: нет ответа' 'Google: no response'}) 424 ($y+38) 220 30 11 $true $ink)
+    }
+    [void](New-HelpLabel $panel (Tr 'IP и страна относятся к запросу Cloudflare; при split routing маршрут Google может отличаться. Задержка — время HTTP-запроса, не ICMP.' 'IP and country refer to the Cloudflare request; Google may use a different split route. Latency is HTTP request time, not ICMP.') 12 232 630 55 10 $false $muted)
+    Apply-WindowTheme $panel
+}
+function Update-DashboardEvents($page) {
+    $v=$page.Tag
+    $filters=@('all','error','check','repair','update')
+    $i=[Math]::Max(0,$v.filter.SelectedIndex)
+    $v.list.BeginUpdate()
+    try { $v.list.Items.Clear(); foreach ($line in @(Get-FilteredEvents $filters[$i])) { [void]$v.list.Items.Add($line) } } finally {$v.list.EndUpdate()}
+}
+function Update-DashboardIntegrity($page) {
+    $checks=@(Get-InstallIntegrity)
+    $lines=@()
+    foreach ($check in $checks) {
+        $title=switch($check.name){'files'{Tr 'Целостность файлов' 'File integrity'} 'versions'{Tr 'Версии компонентов' 'Component versions'} 'startup'{Tr 'Задача автозапуска' 'Startup task'} 'running'{Tr 'Трей запущен' 'Tray running'}}
+        $lines+=($(if($check.ok){'✓'}else{'!'}))+'  '+$title
+    }
+    $page.Tag.Text=($lines -join [Environment]::NewLine)+( [Environment]::NewLine*2)+(Tr 'При проблеме переустанови проверенный релиз. AI Unlocker и его настройки не затрагиваются самопроверкой.' 'If a check fails, reinstall a verified release. Self-check does not touch AI Unlocker settings.')
+}
+function Refresh-OpenDashboard {
+    if ($null -eq $script:dashboard -or $script:dashboard.IsDisposed) { return }
+    $v=$script:dashboard.Tag
+    Update-DashboardStatus $v.statusPage
+    if ($v.tabs.SelectedTab -eq $v.historyPage) { Update-HistoryView $v.historyPage $v.historyPage.Tag.hours }
+    if ($v.tabs.SelectedTab -eq $v.eventPage) { Update-DashboardEvents $v.eventPage }
+}
+function Show-Dashboard([string]$section='status') {
+    if ($script:dashboard -and -not $script:dashboard.IsDisposed) {
+        $v=$script:dashboard.Tag
+        if ($section -eq 'route') {$v.tabs.SelectedTab=$v.routePage} elseif ($section -eq 'history') {$v.tabs.SelectedTab=$v.historyPage}
+        $script:dashboard.Activate();Refresh-OpenDashboard;return
+    }
+    $form=New-Object Windows.Forms.Form
+    $script:dashboard=$form
+    $form.Text='Gemini Proxy Fix 2.0'
+    $form.Icon=$script:iconIdle
+    $form.ClientSize=[Drawing.Size]::new(750,700)
+    $form.MinimumSize=[Drawing.Size]::new(680,500)
+    $form.AutoScaleDimensions=[Drawing.SizeF]::new(96,96);$form.AutoScaleMode='Dpi'
+    $form.StartPosition='CenterScreen';$form.BackColor=[Drawing.Color]::FromArgb(14,21,32)
+    $ink=[Drawing.Color]::FromArgb(235,240,248);$muted=[Drawing.Color]::FromArgb(168,183,204)
+    $form.ForeColor=$ink
+    $tabs=New-Object Windows.Forms.TabControl;$tabs.Dock='Fill'
+    $form.Controls.Add($tabs)
+    $statusPage=New-Object Windows.Forms.TabPage;$statusPage.Text=Tr 'Состояние' 'Status'
+    $routePage=New-Object Windows.Forms.TabPage;$routePage.Text=Tr 'IP и маршрут' 'IP & route'
+    $historyPage=New-Object Windows.Forms.TabPage;$historyPage.Text=Tr 'История' 'History'
+    $eventPage=New-Object Windows.Forms.TabPage;$eventPage.Text=Tr 'События' 'Events'
+    $integrityPage=New-Object Windows.Forms.TabPage;$integrityPage.Text=Tr 'Самопроверка' 'Self-check'
+    foreach($page in @($statusPage,$routePage,$historyPage,$eventPage,$integrityPage)) {$page.AutoScroll=$true;$page.BackColor=$form.BackColor;$page.ForeColor=$ink;[void]$tabs.TabPages.Add($page)}
+    $status=New-HelpLabel $statusPage '' 24 20 670 39 18 $true $ink
+    $check=New-HelpLabel $statusPage '' 24 62 680 27 10 $false $muted
+    $checkButton=New-HelpButton $statusPage (Tr 'Проверить соединение' 'Check connection') 24 95 310 36
+    $restoreButton=New-HelpButton $statusPage (Tr 'Восстановить прокси' 'Restore proxy') 350 95 310 36
+    $checkButton.Add_Click({Start-TrayAction 'Check'});$restoreButton.Add_Click({Start-TrayAction 'Recover'})
+    $up=New-HelpLabel $statusPage '' 24 148 680 32 12 $true $ink
+    $ag=New-HelpLabel $statusPage '' 24 185 680 32 12 $true $ink
+    $google=New-HelpLabel $statusPage '' 24 222 680 32 12 $true $ink
+    $compat=New-HelpLabel $statusPage '' 24 262 680 27 10 $true $muted
+    $owners=New-HelpLabel $statusPage '' 24 292 680 48 10 $false $muted
+    $recommendation=New-HelpLabel $statusPage '' 24 346 680 60 11 $true $ink
+    $stats=New-HelpLabel $statusPage '' 24 418 680 32 12 $true $ink
+    $duration=New-HelpLabel $statusPage '' 24 455 680 28 10 $false $muted
+    $avg=New-HelpLabel $statusPage '' 24 487 680 28 10 $false $muted
+    $current=New-HelpLabel $statusPage '' 24 519 680 28 10 $false $muted
+    $budget=New-HelpLabel $statusPage '' 24 551 680 28 10 $true $ink
+    $statusPage.Tag=[pscustomobject]@{status=$status;check=$check;upstream=$up;service=$ag;google=$google;compat=$compat;owners=$owners;recommendation=$recommendation;stats=$stats;duration=$duration;avg=$avg;current=$current;budget=$budget}
+    $routeButton=New-HelpButton $routePage (Tr 'Проверить IP и Google' 'Check IP and Google') 24 22 310 38
+    $routeButton.Add_Click({Start-TrayAction 'Route'})
+    $routePanel=New-Object Windows.Forms.Panel;$routePanel.Location=[Drawing.Point]::new(12,72);$routePanel.Size=[Drawing.Size]::new(690,410)
+    $routePanel.Tag=New-Object Windows.Forms.ToolTip
+    $routePanel.Add_Disposed({param($sender,$e) $sender.Tag.Dispose()})
+    $routePage.Controls.Add($routePanel);Update-DashboardRoute $routePanel $script:lastRouteResults
+    Initialize-DashboardHistory $historyPage
+    $filter=New-Object Windows.Forms.ComboBox;$filter.DropDownStyle='DropDownList';$filter.Location=[Drawing.Point]::new(24,20);$filter.Size=[Drawing.Size]::new(300,30)
+    foreach($label in @((Tr 'Все' 'All'),(Tr 'Ошибки' 'Errors'),(Tr 'Проверки' 'Checks'),(Tr 'Восстановления' 'Repairs'),(Tr 'Обновления' 'Updates'))){[void]$filter.Items.Add($label)}
+    $eventPage.Controls.Add($filter)
+    $eventRefresh=New-HelpButton $eventPage (Tr 'Обновить' 'Refresh') 350 18 140 34
+    $eventList=New-Object Windows.Forms.ListBox;$eventList.Location=[Drawing.Point]::new(24,66);$eventList.Size=[Drawing.Size]::new(680,540);$eventList.HorizontalScrollbar=$true
+    $eventList.BackColor=[Drawing.Color]::FromArgb(24,34,49);$eventList.ForeColor=$ink
+    $eventPage.Controls.Add($eventList);$eventPage.Tag=[pscustomobject]@{filter=$filter;list=$eventList}
+    $filter.Add_SelectedIndexChanged({param($sender,$e) Update-DashboardEvents $sender.Parent});$filter.SelectedIndex=0
+    $eventRefresh.Add_Click({param($sender,$e) Update-DashboardEvents $sender.Parent})
+    $integrityText=New-HelpLabel $integrityPage '' 24 80 680 260 12 $true $ink
+    $integrityPage.Tag=$integrityText
+    $verify=New-HelpButton $integrityPage (Tr 'Проверить компоненты' 'Verify components') 24 22 310 38
+    $verify.Add_Click({param($sender,$e) Update-DashboardIntegrity $sender.Parent})
+    $form.Tag=[pscustomobject]@{tabs=$tabs;statusPage=$statusPage;routePage=$routePage;routePanel=$routePanel;historyPage=$historyPage;eventPage=$eventPage;integrityPage=$integrityPage}
+    $tabs.Add_SelectedIndexChanged({Refresh-OpenDashboard})
+    $form.Add_FormClosed({$script:dashboard=$null})
+    Update-DashboardStatus $statusPage;Update-DashboardIntegrity $integrityPage
+    if ($section -eq 'route') {$tabs.SelectedTab=$routePage} elseif ($section -eq 'history') {$tabs.SelectedTab=$historyPage}
+    Apply-WindowTheme $form
+    $form.Show()
+}
+function Show-Onboarding {
+    if ((Test-Path -LiteralPath $onboardingPath) -or (Test-Path -LiteralPath $configPath) -or (Test-Path -LiteralPath $healthPath)) { return }
+    $form=New-Object Windows.Forms.Form
+    $form.Text=Tr 'Первый запуск Gemini Proxy Fix' 'Welcome to Gemini Proxy Fix'
+    $form.ClientSize=[Drawing.Size]::new(520,280);$form.StartPosition='CenterScreen';$form.FormBorderStyle='FixedDialog'
+    $form.AutoScaleDimensions=[Drawing.SizeF]::new(96,96);$form.AutoScaleMode='Dpi';$form.BackColor=[Drawing.Color]::FromArgb(14,21,32)
+    $ink=[Drawing.Color]::FromArgb(235,240,248);$muted=[Drawing.Color]::FromArgb(168,183,204)
+    [void](New-HelpLabel $form (Tr 'Настрой подключение' 'Set up your connection') 24 20 472 35 18 $true $ink)
+    [void](New-HelpLabel $form (Tr 'Подключи VPN, запусти AI Unlocker и выбери HTTP/mixed-прокси. Автовосстановление по умолчанию выключено.' 'Connect VPN, start AI Unlocker and select the HTTP/mixed proxy. Automatic repair is off by default.') 24 65 472 52 10 $false $muted)
+    $profile=New-Object Windows.Forms.ComboBox;$profile.DropDownStyle='DropDownList';$profile.Location=[Drawing.Point]::new(24,128);$profile.Size=[Drawing.Size]::new(200,28)
+    [void]$profile.Items.Add('Karing');[void]$profile.Items.Add('Hoss');[void]$profile.Items.Add((Tr 'Свой' 'Custom'));$form.Controls.Add($profile)
+    $address=New-Object Windows.Forms.TextBox;$address.Location=[Drawing.Point]::new(240,128);$address.Size=[Drawing.Size]::new(256,28);$form.Controls.Add($address)
+    $form.Tag=[pscustomobject]@{profile=$profile;address=$address}
+    $profile.Add_SelectedIndexChanged({param($sender,$e) $sender.Parent.Tag.address.Text=if($sender.SelectedIndex -eq 0){'127.0.0.1:3067'}else{'127.0.0.1:'}})
+    $profile.SelectedIndex=0
+    $save=New-HelpButton $form (Tr 'Сохранить' 'Save') 24 190 228 42
+    $later=New-HelpButton $form (Tr 'Позже' 'Later') 268 190 228 42;$later.DialogResult='Cancel'
+    $save.Add_Click({param($sender,$e) try{$window=$sender.FindForm();$v=$window.Tag;$id=@('karing','hoss','custom')[$v.profile.SelectedIndex];[void](Save-ProxyProfile $id $v.address.Text);Refresh-ProxyProfiles;$window.DialogResult='OK';$window.Close()}catch{Show-Message $_.Exception.Message $true}})
+    $form.CancelButton=$later
+    try { Apply-WindowTheme $form; [void]$form.ShowDialog(); [IO.File]::WriteAllText($onboardingPath,'{"shown":true}',$utf8) }
+    finally {$form.Dispose()}
+}
+
 function Find-NotepadPlusPlus {
     $candidates = @()
     # App Paths can point to a non-standard installed location.
@@ -3055,6 +3539,7 @@ function Start-GitHubUpdateCheck([bool]$manual,[bool]$rollback = $false) {
         $start.FileName = $windowsPS
         $updateMode = if ($rollback) {'Rollback'} else {'Check'}
         $start.Arguments = '-NoProfile -STA -File "' + $updater + '" -Mode ' + $updateMode + ' -Repository "' + $repo + '" -CurrentVersion "' + $appVersion + '" -ResultFile "' + $script:updateResultFile + '"'
+        if ($manual) { $start.Arguments += ' -Manual' }
         $start.WorkingDirectory = $root; $start.UseShellExecute = $false; $start.CreateNoWindow = $true
         $script:updateWorker = [Diagnostics.Process]::Start($start)
         if ($null -eq $script:updateWorker) { throw (Tr 'Не удалось запустить проверку обновлений.' 'Could not start the update check.') }
@@ -3084,6 +3569,34 @@ function Start-ApplyDownloadedUpdate([string]$id) {
 }
 
 
+function Refresh-McpMenu {
+    $prefs=Read-McpSettings
+    $script:mcpEnableItem.Checked=$prefs.enabled
+    $script:mcpRepairItem.Checked=$prefs.allowRepair
+    $script:mcpRepairItem.Enabled=$prefs.enabled
+    $script:mcpCopyItem.Enabled=$prefs.enabled
+    $script:mcpPromptItem.Enabled=$prefs.enabled
+    $script:mcpEnableItem.Text=$(if($prefs.enabled){'●  '}else{'○  '})+(Tr 'Разрешить MCP' 'Enable MCP')
+    $script:mcpRepairItem.Text=$(if($prefs.allowRepair){'●  '}else{'○  '})+(Tr 'Разрешить восстановление' 'Allow repair')
+    $script:mcpCopyItem.Text=Tr 'Копировать конфигурацию' 'Copy configuration'
+    $script:mcpPromptItem.Text=Tr 'Копировать инструкцию для ИИ' 'Copy AI connection instructions'
+    $script:mcpRotateItem.Text=Tr 'Перевыпустить ключ' 'Rotate local key'
+}
+function Copy-McpConfig([bool]$prompt=$false) {
+    $state=Read-McpSettings
+    if(-not $state.enabled){Set-TrayStatus (Tr 'Сначала включи MCP' 'Enable MCP first') 'warning';return}
+    $key=Read-McpKey
+    $config=@{mcpServers=@{'gemini-proxy-fix'=@{command=$windowsPS;args=@('-NoProfile','-NonInteractive','-File',$mcpAdapterPath);env=@{GEMINI_PROXY_FIX_MCP_KEY=$key}}}}
+    $json=$config|ConvertTo-Json -Depth 6
+    if ($prompt) {
+        # Copy instructions without secret; the actual config is separately copied when requested.
+        [Windows.Forms.Clipboard]::SetText((Tr 'Подключи Gemini Proxy Fix к моему MCP-хосту. Используй локальный stdio-адаптер и конфигурацию, скопированную из меню MCP. Не печатай и не сохраняй ключ в журнале. Найди руководство MCP.md и SKILL.md в репозитории, указанном в разделе «Источник обновлений». Сначала проверь tools/list и proxy_status.' 'Connect Gemini Proxy Fix to my MCP host using its local stdio adapter and the configuration copied from its MCP menu. Never print or log the key. Read MCP.md and SKILL.md in the repository configured under Update source. Verify tools/list and proxy_status first.'))
+    } else {
+        [Windows.Forms.Clipboard]::SetText($json)
+        Set-TrayStatus (Tr 'Конфигурация MCP скопирована' 'MCP configuration copied') 'idle' (Tr 'Содержит секретный ключ. Вставь только в доверенный MCP-хост.' 'Contains the secret key. Paste into a trusted MCP host only.')
+    }
+}
+
 function Refresh-AutoCheckbox {
     # The dark renderer draws one fixed-size checkbox, independently of text glyphs.
     $script:autoItem.Checked = $script:autoEnabled
@@ -3107,7 +3620,7 @@ function Refresh-TrayLanguage {
     $script:proxyInput.ToolTipText = Tr 'Например 127.0.0.1:3067. Укажи HTTP/mixed-порт своего VPN-клиента.' 'For example, 127.0.0.1:3067. Use the HTTP/mixed port from your VPN client.'
     $script:saveProxyItem.Text = Tr 'Сохранить прокси' 'Save proxy'
     $script:logItem.Text = Tr 'Открыть журнал' 'Open log'
-    $script:diagnosticsItem.Text = Tr 'Диагностика и статистика' 'Diagnostics and statistics'
+    $script:diagnosticsItem.Text = Tr 'Панель диагностики' 'Diagnostics dashboard'
     $script:routeItem.Text = Tr 'IP, страна и задержка Google' 'IP, country and Google latency'
     $script:exportItem.Text = Tr 'Экспорт обезличенной диагностики…' 'Export redacted diagnostics…'
     $script:rollbackItem.Text = Tr 'Откатить версию…' 'Roll back version…'
@@ -3119,6 +3632,7 @@ function Refresh-TrayLanguage {
     $script:disableItem.Text = Tr 'Отключить автозапуск' 'Disable startup'
     $script:exitItem.Text = Tr 'Выход' 'Exit'
     $script:languageItem.Text = Tr 'Язык / Language' 'Language / Язык'
+    Refresh-McpMenu
     $script:langAutoItem.Checked = $script:languageChoice -eq 'auto'
     $script:langEnItem.Checked = $script:languageChoice -eq 'en'
     $script:langRuItem.Checked = $script:languageChoice -eq 'ru'
@@ -3149,6 +3663,8 @@ function Show-Tray {
     $acquired = $false
     try { $acquired = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $acquired = $true }
     if (-not $acquired) { $mutex.Dispose(); return }
+    $script:shutdownEvent=[Threading.EventWaitHandle]::new($false,[Threading.EventResetMode]::AutoReset,('Local\GeminiProxyFixExit-'+$ownerSid))
+    $script:exitRequested=$false
     $script:worker = $null
     $script:workerAction = ''
     $script:autoEnabled = Read-AutoRecoveryEnabled
@@ -3214,6 +3730,19 @@ function Show-Tray {
     $script:checkUpdatesItem = Add-TrayAction (Tr 'Проверить обновления' 'Check for updates')
     $script:rollbackItem = Add-TrayAction (Tr 'Откатить версию…' 'Roll back version…')
     $script:updateSourceItem = Add-TrayAction (Tr 'Источник обновлений…' 'Update source…')
+    $script:mcpItem=Add-TrayAction 'MCP'
+    $script:mcpEnableItem=$script:mcpItem.DropDownItems.Add('Enable MCP')
+    $script:mcpRepairItem=$script:mcpItem.DropDownItems.Add('Allow repair')
+    $script:mcpCopyItem=$script:mcpItem.DropDownItems.Add('Copy configuration')
+    $script:mcpPromptItem=$script:mcpItem.DropDownItems.Add('Copy AI connection instructions')
+    $script:mcpRotateItem=$script:mcpItem.DropDownItems.Add('Rotate local key')
+    $script:mcpItem.DropDown.ShowImageMargin=$false;$script:mcpItem.DropDown.ShowCheckMargin=$false;$script:mcpItem.DropDown.Renderer=$script:menu.Renderer
+    if($script:darkMenu){$script:mcpItem.DropDown.BackColor=$script:menu.BackColor;foreach($item in $script:mcpItem.DropDownItems){$item.ForeColor=$script:menu.ForeColor}}
+    $script:mcpEnableItem.Add_Click({try{$v=Read-McpSettings;if(-not $v.enabled){try{[void](Read-McpKey)}catch{[void](New-McpKey)}};Write-McpSettings (-not $v.enabled) $false;Refresh-McpMenu}catch{Show-Message $_.Exception.Message $true}})
+    $script:mcpRepairItem.Add_Click({try{$v=Read-McpSettings;if($v.enabled){$allow=-not $v.allowRepair;if($allow){$answer=[Windows.Forms.MessageBox]::Show((Tr 'Разрешить доверенному MCP-хосту восстанавливать прокси? Это может перезапускать службу AI Unlocker.' 'Allow a trusted MCP host to repair the proxy? This may restart AI Unlocker DNS.'),'Gemini Proxy Fix',[Windows.Forms.MessageBoxButtons]::YesNo,[Windows.Forms.MessageBoxIcon]::Question);if($answer -ne 'Yes'){return}};Write-McpSettings $true $allow;Refresh-McpMenu}}catch{Show-Message $_.Exception.Message $true}})
+    $script:mcpCopyItem.Add_Click({try{Copy-McpConfig}catch{Show-Message $_.Exception.Message $true}})
+    $script:mcpPromptItem.Add_Click({try{Copy-McpConfig $true}catch{Show-Message $_.Exception.Message $true}})
+    $script:mcpRotateItem.Add_Click({try{[void](New-McpKey);$v=Read-McpSettings;Write-McpSettings $v.enabled $false;Refresh-McpMenu;Set-TrayStatus (Tr 'Ключ MCP заменён' 'MCP key rotated') 'idle' (Tr 'Переподключи доверенные клиенты.' 'Reconnect trusted clients.')}catch{Show-Message $_.Exception.Message $true}})
     $script:languageItem = Add-TrayAction (Tr 'Язык / Language' 'Language / Язык')
     $script:langAutoItem = $script:languageItem.DropDownItems.Add('Auto (Windows)')
     $script:langEnItem = $script:languageItem.DropDownItems.Add('English')
@@ -3242,6 +3771,7 @@ function Show-Tray {
         }
     })
     # Right click is provided by NotifyIcon.ContextMenuStrip. Left click shows the same menu.
+    $script:tray.Add_BalloonTipClicked({ Show-Dashboard })
     $script:tray.Add_MouseClick({
         param($sender, $eventArgs)
         if ($eventArgs.Button -eq [Windows.Forms.MouseButtons]::Left) {
@@ -3253,7 +3783,17 @@ function Show-Tray {
     # Polls the already-running worker without blocking the UI.
     $script:timer.Interval = 500
     $script:timer.Add_Tick({
-        if ($null -eq $script:worker -or -not $script:worker.HasExited) { return }
+        if ($null -eq $script:worker) { return }
+        if (-not $script:worker.HasExited) {
+            $decision=Get-WorkerTimeoutAction $script:workerAction (([DateTimeOffset]::UtcNow-$script:workerStarted).TotalSeconds)
+            if ($decision -eq 'terminate_read_only') { try { $script:worker.Kill() } catch {} }
+            elseif ($decision -eq 'quarantine' -and -not $script:workerOvertime) {
+                $script:workerOvertime=$true
+                Set-TrayStatus (Tr 'Операция задерживается' 'Operation taking too long') 'warning' (Tr 'Восстановление может менять настройки; дождись завершения. Новые операции не запустятся.' 'Repair may be changing settings; wait for completion. New operations are blocked.')
+                try { Write-RecoveryLog '[error] Repair exceeded watchdog threshold; not terminated.' } catch {}
+            }
+            return
+        }
         $script:timer.Stop()
         $exitCode = $script:worker.ExitCode
         $quiet = $true
@@ -3279,7 +3819,8 @@ function Show-Tray {
             $script:worker = $null
             Set-TrayBusy $false
         }
-        if ($routeResult) { $script:menu.Close(); try { Show-RouteWindow $routeResult } catch { Show-Message $_.Exception.Message $true } }
+        if ($routeResult) { $script:lastRouteResults=$routeResult; $script:menu.Close(); try { Show-Dashboard 'route'; Update-DashboardRoute $script:dashboard.Tag.routePanel $routeResult } catch { Show-Message $_.Exception.Message $true } }
+        Refresh-OpenDashboard
     })
     $script:networkDue = [long]0
     $script:networkLastTick = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
@@ -3288,6 +3829,11 @@ function Show-Tray {
     $script:networkTimer = New-Object Windows.Forms.Timer
     $script:networkTimer.Interval = 2000
     $script:networkTimer.Add_Tick({
+        if ($script:shutdownEvent.WaitOne(0)) { $script:exitRequested=$true; $script:autoTimer.Stop() }
+        if ($script:exitRequested) {
+            if ($null -eq $script:worker -and $null -eq $script:updateWorker) { [Windows.Forms.Application]::Exit() }
+            return
+        }
         $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
         $changed = ($now - $script:networkLastTick -gt 15)
         $script:networkLastTick = $now
@@ -3354,11 +3900,11 @@ function Show-Tray {
     $script:updateSourceItem.Add_Click({ $script:menu.Close(); try { Configure-GitHubRepository } catch { Show-Message $_.Exception.Message $true } })
     $script:checkItem.Add_Click({ Start-TrayAction 'Check' })
     $script:recoverItem.Add_Click({ Start-TrayAction 'Recover' })
-    $script:routeItem.Add_Click({ Start-TrayAction 'Route' })
+    $script:routeItem.Add_Click({ $script:menu.Close(); Show-Dashboard 'route'; Start-TrayAction 'Route' })
     $script:exportItem.Add_Click({ $script:menu.Close(); try { Export-RedactedDiagnostics } catch { Show-Message $_.Exception.Message $true } })
     $script:rollbackItem.Add_Click({ Start-GitHubUpdateCheck $true $true })
-    $script:diagnosticsItem.Add_Click({ $script:menu.Close(); try { Show-DiagnosticsWindow } catch { Show-Message $_.Exception.Message $true } })
-    $script:historyItem.Add_Click({ $script:menu.Close(); try { Show-HistoryWindow } catch { Show-Message $_.Exception.Message $true } })
+    $script:diagnosticsItem.Add_Click({ $script:menu.Close(); try { Show-Dashboard } catch { Show-Message $_.Exception.Message $true } })
+    $script:historyItem.Add_Click({ $script:menu.Close(); try { Show-Dashboard 'history' } catch { Show-Message $_.Exception.Message $true } })
     $script:logItem.Add_Click({
         $script:menu.Close()
         try { Open-RecoveryLog } catch { Show-Message ((Tr 'Не удалось открыть журнал: ' 'Could not open the log: ') + $_.Exception.Message) $true }
@@ -3373,10 +3919,16 @@ function Show-Tray {
     })
     $script:exitItem.Add_Click({ $script:menu.Close(); [Windows.Forms.Application]::Exit() })
     $script:tray.Visible = $true
-    Start-GitHubUpdateCheck $false
-    if ($script:autoEnabled) { $script:autoTimer.Start() }
-    try { [Windows.Forms.Application]::Run() }
+    [IO.File]::WriteAllText($readyPath,(@{version=$appVersion;pid=$PID;at=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()} | ConvertTo-Json -Compress),$utf8)
+    try {
+        Show-Onboarding
+        if (-not $script:exitRequested) { Start-GitHubUpdateCheck $false }
+        if ($script:autoEnabled -and -not $script:exitRequested) { $script:autoTimer.Start() }
+        if (-not $script:exitRequested) { [Windows.Forms.Application]::Run() }
+    }
     finally {
+        $script:shutdownEvent.Dispose()
+        Remove-Item -LiteralPath $readyPath -ErrorAction SilentlyContinue
         $script:networkTimer.Stop()
         $script:networkTimer.Dispose()
         if ($script:networkWatching) { [GeminiNetworkWatcher]::Stop() }
@@ -3410,7 +3962,11 @@ try {
         'Recover' { Read-ProxySelection; Invoke-Worker 'Recover' }
         'Auto' { Read-ProxySelection; Invoke-Worker 'Auto' }
         'Route' { Read-ProxySelection; Invoke-Worker 'Route' }
+        'McpStatus' { if(-not(Test-McpAccess)){exit 1};if($ResultFile){[IO.File]::WriteAllText($ResultFile,(@{ok=$true;report=(New-RedactedReport (Read-HealthState) $appVersion)}|ConvertTo-Json -Depth 8 -Compress),$utf8)};exit 0 }
+        'McpCheck' { if(-not(Test-McpAccess)){exit 1};$script:mcpCall=$true;Read-ProxySelection;Invoke-Worker 'Check' }
+        'McpRecover' { if(-not(Test-McpAccess $true)){exit 1};$script:mcpCall=$true;Read-ProxySelection;Invoke-Worker 'Recover' }
         'Uninstall' {
+            Request-TrayExit
             Remove-TrayAutorun
             Show-Message (Tr 'Автозапуск удалён. Если иконка уже запущена, выбери «Выход» в её меню.' 'Startup removed. If the tray app is running, select Exit in its menu.')
         }

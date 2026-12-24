@@ -260,4 +260,17 @@ class TrayContract(unittest.TestCase):
         self.assertIn("function Get-WindowsTheme",self.s)
         self.assertIn("SetProcessDpiAwarenessContext",self.s)
         self.assertIn("function Apply-WindowTheme",self.s)
+    def test_v2_health_budget_and_watchdog(self):
+        for label in ("function Get-AutoRepairBudget", "autoRepairTimes", "outageStartedAt", "lastOutageSeconds", "function Get-WorkerTimeoutAction", "Add_BalloonTipClicked"):
+            self.assertIn(label,self.s)
+    def test_v2_dashboard_integrity_and_setup(self):
+        for label in ("function Show-Dashboard", "function Get-InstallIntegrity", "function Wait-TrayReady", "function Show-Onboarding", "function Get-FilteredEvents"):
+            self.assertIn(label,self.s)
+        self.assertTrue(Path('installer.cs').is_file())
+        self.assertIn('GeminiProxyFixPayload',Path('installer.cs').read_text())
+    def test_v2_skip_exact_version(self):
+        updater=Path('github-update.ps1').read_text(encoding='utf-8-sig')
+        self.assertIn("function Test-SkippedVersion",updater)
+        self.assertIn("gemini-update-skip.json",updater)
+        self.assertIn("Skip this version",updater)
 if __name__ == '__main__': unittest.main()

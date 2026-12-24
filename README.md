@@ -17,6 +17,12 @@ A lightweight Windows tray companion for **[AI Unlocker](https://github.com/conf
 
 *Illustrative interface preview using sample diagnostic data, not a live connection or a Windows screenshot.*
 
+## Version 2.0
+
+The diagnostics dashboard combines status, route/IP, history, filterable events and installed-component self-check. One-minute automatic checks remain opt-in; at most three automated repair opportunities per rolling hour prevent restart loops. Observed outage intervals are recorded, and read-only workers have a watchdog while potentially mutating repairs are never killed by it. Setup verifies a fresh tray-ready marker. Skip an individual update or roll back to the previous verified release.
+
+**New:** [MCP setup and security](MCP.md) · [AI skill](SKILL.md). The optional local stdio adapter uses a randomly generated DPAPI-encrypted key; separate repair permission is off by default. No network listener.
+
 ## Features
 
 | Tool | What it does |
@@ -46,7 +52,7 @@ This project is independent from AI Unlocker and does not provide VPN services o
 
 ## Installation
 
-1. Open [Releases](https://github.com/Kelltomal/Gemini-Proxy-Fix/releases/latest) and download the installer ZIP, not the automatic source-code archive.
+1. Open [Releases](https://github.com/Kelltomal/Gemini-Proxy-Fix/releases/latest) and download the **Setup EXE** (recommended) or installer ZIP, not the automatic source-code archive. The EXE offers Install and Uninstall and is unsigned; verify the release digest before running. It will not change PowerShell execution policy.
 2. Extract the full ZIP to a local folder.
 3. If an older copy is running, choose **Exit** from its tray menu. Run `Install.cmd`.
 4. The app installs its launcher and an interactive logon task for the current Windows user. No recurring scheduled task is created.
@@ -104,7 +110,7 @@ The app detects the Windows display language: Russian on a Russian system, Engli
 
 ## Updating
 
-The app offers a newer stable GitHub release at startup. Choose **Update** or **Later**, or select **Check for updates** manually. The ZIP is verified against the SHA-256 digest reported by GitHub. Selected proxy, language, automatic mode, and local statistics remain unchanged. No token is required for public releases. The digest verifies download integrity, not the security of the repository account.
+The app offers a newer stable GitHub release at startup. Choose **Update**, **Later**, or **Skip this version**, or select **Check for updates** manually. The ZIP is verified against the SHA-256 digest reported by GitHub. Selected proxy, language, automatic mode, and local statistics remain unchanged. No token is required for public releases. The digest verifies download integrity, not the security of the repository account.
 
 ## Troubleshooting
 

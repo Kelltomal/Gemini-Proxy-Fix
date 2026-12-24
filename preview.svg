@@ -9,7 +9,7 @@
   <rect width="1000" height="640" rx="18" fill="url(#background)"/>
   <rect x="34" y="58" width="326" height="526" rx="7" stroke="#394557" fill="#121926" filter="url(#shadow)"/>
   <text x="54" y="85" font-size="18" class="heading">Gemini Proxy Fix</text>
-  <text x="54" y="106" font-size="12" class="muted">Karing → AI Unlocker / Hoss · v1.9.3</text>
+  <text x="54" y="106" font-size="12" class="muted">Karing → AI Unlocker / Hoss · v2.0.0</text>
   <text x="54" y="129" font-size="14" class="green bold">● Route reachable</text>
   <text x="54" y="148" font-size="12" class="muted">Last check: 14:32:15 · 182 ms</text>
   <path d="M46 162H348M46 252H348M46 361H348M46 512H348" stroke="#303d50" />

@@ -5,13 +5,16 @@ param(
     [string]$CurrentVersion = '1.8.1',
     [string]$ResultFile = '',
     [string]$StageId = '',
+    [switch]$Manual,
     [int]$ParentPid = 0
 )
 $ErrorActionPreference = 'Stop'
+$componentVersion = '2.0.0'
 $root = Join-Path $env:LOCALAPPDATA 'AGUnlocker'
 $updateRoot = Join-Path $root 'gemini-updates'
 $taskName = 'AG Unlocker Proxy Recovery Tray'
 $sourcePath = Join-Path $root 'proxy-recovery-tray.github.json'
+$skipPath = Join-Path $root 'gemini-update-skip.json'
 $utf8 = [Text.UTF8Encoding]::new($false)
 $windowsPS = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
 $launcherPath = Join-Path $root 'gemini-proxy-fix-launcher.exe'
@@ -95,6 +98,19 @@ function Get-PreviousStableRelease([string]$repo) {
     if (-not $release) { throw (Tr 'Предыдущий проверяемый релиз не найден.' 'No previous verifiable release was found.') }
     return $release
 }
+function Test-SkippedVersion([string]$version,[bool]$manual) {
+    if ($manual) { return $false }
+    try {
+        $saved=Get-Content -LiteralPath $skipPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        return ($saved.version -ceq $version)
+    } catch { return $false }
+}
+function Save-SkippedVersion([string]$version) {
+    if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid version.' }
+    $temp=$skipPath+'.tmp'
+    [IO.File]::WriteAllText($temp,(@{version=$version}|ConvertTo-Json -Compress),$utf8)
+    if (Test-Path -LiteralPath $skipPath) {[IO.File]::Replace($temp,$skipPath,$null)}else{[IO.File]::Move($temp,$skipPath)}
+}
 function Show-UpdatePrompt($release,[string]$repo,[bool]$rollback=$false) {
     Add-Type -AssemblyName System.Windows.Forms
     Add-Type -AssemblyName System.Drawing
@@ -146,6 +162,14 @@ function Show-UpdatePrompt($release,[string]$repo,[bool]$rollback=$false) {
     $install.FlatStyle = [Windows.Forms.FlatStyle]::Flat
     $install.ForeColor = [Drawing.Color]::White; $install.BackColor = [Drawing.Color]::FromArgb(48,112,210)
     $form.Controls.Add($install)
+    if (-not $rollback) {
+        $later.Size=[Drawing.Size]::new(138,42)
+        $install.Location=[Drawing.Point]::new(326,228);$install.Size=[Drawing.Size]::new(142,42)
+        $skip=New-Object Windows.Forms.Button;$skip.Text=Tr 'Пропустить версию' 'Skip this version'
+        $skip.Location=[Drawing.Point]::new(170,228);$skip.Size=[Drawing.Size]::new(146,42)
+        $skip.DialogResult=[Windows.Forms.DialogResult]::Ignore
+        $form.Controls.Add($skip)
+    }
     $form.AcceptButton = $install; $form.CancelButton = $later
     $light=$true
     try { $light = ((Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' -Name AppsUseLightTheme).AppsUseLightTheme -ne 0) } catch {}
@@ -156,7 +180,7 @@ function Show-UpdatePrompt($release,[string]$repo,[bool]$rollback=$false) {
         $later.BackColor=[Drawing.SystemColors]::Control; $later.ForeColor=[Drawing.SystemColors]::ControlText
         $install.BackColor=[Drawing.SystemColors]::Highlight; $install.ForeColor=[Drawing.SystemColors]::HighlightText
     }
-    try { return ($form.ShowDialog() -eq [Windows.Forms.DialogResult]::Yes) }
+    try { return [string]$form.ShowDialog() }
     finally { $form.Dispose() }
 }
 function Test-StageHash([string]$archive,[string]$expected) {
@@ -186,7 +210,13 @@ function Check-Update([bool]$rollback=$false) {
         Write-Result @{ok=$true;action='none';message=(Tr 'Установлена актуальная версия.' 'You have the latest version.')}
         return
     }
-    if (-not (Show-UpdatePrompt $release $repo $rollback)) {
+    if (-not $rollback -and (Test-SkippedVersion $release.version ([bool]$Manual))) {
+        Write-Result @{ok=$true;action='none';message=(Tr 'Эта версия пропущена.' 'This version is skipped.')}
+        return
+    }
+    $choice=Show-UpdatePrompt $release $repo $rollback
+    if ($choice -eq 'Ignore' -and -not $rollback) { Save-SkippedVersion $release.version; Write-Result @{ok=$true;action='none';message=(Tr 'Версия пропущена.' 'Version skipped.')}; return }
+    if ($choice -ne 'Yes') {
         Write-Result @{ok=$true;action='none';message=(Tr 'Обновление отложено.' 'Update postponed.')}
         return
     }
@@ -226,7 +256,7 @@ function Apply-Update {
     if ($task.State -eq 'Running') { throw (Tr 'Задача предыдущей версии ещё работает.' 'The previous version startup task is still running.') }
     $before = Join-Path $stage 'rollback'
     New-Item -ItemType Directory -Path $before -Force | Out-Null
-    $installed = @('proxy-recovery-tray.ps1','github-update.ps1','gemini-proxy-fix-launcher.exe')
+    $installed = @('proxy-recovery-tray.ps1','github-update.ps1','gemini-proxy-fix-launcher.exe','gemini-install-manifest.json','gemini-proxy-mcp.ps1')
     foreach ($name in $installed) {
         $path = Join-Path $root $name
         if (Test-Path -LiteralPath $path) { Copy-Item -LiteralPath $path -Destination (Join-Path $before $name) -Force }
@@ -243,6 +273,15 @@ function Apply-Update {
         Write-UpdateLog "Installed $($record.version)."
     } catch {
         $task = Get-ScheduledTask -TaskPath '\' -TaskName $taskName -ErrorAction SilentlyContinue
+        if ($task -and $task.State -eq 'Running' -and @($task.Actions).Count -eq 1 -and $task.Actions[0].Execute -eq $launcherPath) {
+            try {
+                $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+                $event=[Threading.EventWaitHandle]::OpenExisting('Local\GeminiProxyFixExit-'+$sid)
+                try {[void]$event.Set()}finally{$event.Dispose()}
+                $timeout=(Get-Date).AddSeconds(45)
+                do {Start-Sleep -Milliseconds 350;$task=Get-ScheduledTask -TaskPath '\' -TaskName $taskName} while($task.State -eq 'Running' -and (Get-Date) -lt $timeout)
+            } catch {}
+        }
         if ($task -and $task.State -ne 'Running' -and @($task.Actions).Count -eq 1 -and $task.Actions[0].Execute -eq $launcherPath) {
             foreach ($name in $installed) {
                 if (Test-Path -LiteralPath (Join-Path $before $name)) {

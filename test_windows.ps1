@@ -1,4 +1,4 @@
-# Execute bounded, isolated Windows PowerShell 5.1 tests. No network, scheduled tasks or real user settings.
+﻿# Execute bounded, isolated Windows PowerShell 5.1 tests. No network, scheduled tasks or real user settings.
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 $checks = 0
@@ -23,7 +23,9 @@ $names = @('Tr','Normalize-LocalProxy','New-Result','New-Diagnostic','Invoke-Che
     'New-HistorySample','Write-HistorySample','Read-HistorySamples','Get-HistoryBuckets','Update-NetworkCheck',
     'Get-HistoryReason','Format-HealthTime','Add-HistoryBar','Update-HistoryView',
     'Test-SettingsSchema','Get-NextAction','Convert-TraceResponse','Get-CountryName','Get-CountryFlag','New-CountryFlagImage',
-    'New-RedactedReport','Get-ReportNumber','Get-WindowsTheme','Apply-WindowTheme')
+    'New-RedactedReport','Get-ReportNumber','Get-WindowsTheme','Apply-WindowTheme',
+    'Get-AutoRepairBudget','Update-OutageDuration','Get-WorkerTimeoutAction','Get-FilteredEvents','Get-ComponentHashes','Write-InstallManifest','Get-InstallIntegrity',
+    'Read-McpSettings','Write-McpSettings','New-McpKey','Read-McpKey','Test-McpAccess','Install-McpAdapter','Wait-TrayReady')
 foreach ($name in $names) {
     $definition = @($ast.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name}, $true))
     Assert-True ($definition.Count -eq 1) "Found production function $name"
@@ -38,6 +40,14 @@ $healthPath = Join-Path $root 'health.json'
 $autoPath = Join-Path $root 'auto.json'
 $configPath = Join-Path $root 'proxy.json'
 $historyPath = Join-Path $root 'history'
+$mcpSettingsPath=Join-Path $root 'gemini-mcp.json'
+$mcpKeyPath=Join-Path $root 'gemini-mcp.key'
+$mcpAdapterPath=Join-Path $root 'gemini-proxy-mcp.ps1'
+$installManifestPath=Join-Path $root 'gemini-install-manifest.json'
+$readyPath=Join-Path $root 'gemini-tray-ready.json'
+$launcherPath=Join-Path $root 'gemini-proxy-fix-launcher.exe'
+$appVersion='2.0.0';$script:mcpCall=$false
+function Get-OwnedTrayTask { [pscustomobject]@{State='Running'} }
 $utf8 = New-Object System.Text.UTF8Encoding($false)
 $upstream = '127.0.0.1:3067'
 $localProxy = 'http://127.0.0.1:53129'
@@ -102,6 +112,9 @@ try {
     Assert-True (-not $result.notify -and $script:repairCalls -eq 3) 'No duplicate critical alert during cooldown'
     $health.nextRepairAt = 0; Write-HealthState $health
     $result = Invoke-HealthOperation 'Auto'
+    Assert-True ($script:repairCalls -eq 3 -and -not $result.notify) 'Three automatic repair opportunities per hour cap further attempts'
+    $health=Read-HealthState; $health.autoRepairTimes=@(); $health.nextRepairAt=0; Write-HealthState $health
+    $result = Invoke-HealthOperation 'Auto'
     $health = Read-HealthState
     Assert-True (-not $result.notify -and $health.criticalNotified -and $script:repairCalls -eq 4) 'No duplicate critical alert after subsequent failed repair'
     $health.nextRepairAt = 0; Write-HealthState $health
@@ -121,6 +134,7 @@ try {
     Assert-True ((Read-HealthState).successfulRecoveries -eq 2) 'Manual recovery of an outage is recorded'
     [IO.File]::WriteAllText($autoPath,'{"enabled":true}',$utf8)
     $script:repairWorks = $false; $script:probeLocal = $false
+    $health=Read-HealthState;$health.autoRepairTimes=@();Write-HealthState $health
     for ($i=1; $i -le 3; $i++) {
         $health = Read-HealthState; $health.nextRepairAt=0; Write-HealthState $health
         $result = Invoke-HealthOperation 'Auto'
@@ -203,7 +217,7 @@ try {
     $health.lastDiagnostic | Add-Member -NotePropertyName googleMs -NotePropertyValue 'secret-token-456' -Force
     $report=New-RedactedReport $health '1.9.3' | ConvertTo-Json -Depth 5
     Assert-True ($report -notmatch 'private-IP-123|secret-token-456|other_process|1234|upstreamAddress' -and $report -match 'conflictCount') 'Export report excludes IPs, raw fields, process names and PIDs'
-    foreach ($name in @('Convert-ReleaseMetadata','Select-PreviousStableRelease')) {
+    foreach ($name in @('Convert-ReleaseMetadata','Select-PreviousStableRelease','Test-SkippedVersion','Save-SkippedVersion')) {
         $definition=@($updaterAst.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name},$true))
         Assert-True ($definition.Count -eq 1) "Found updater function $name"
         Invoke-Expression $definition[0].Extent.Text
@@ -214,6 +228,59 @@ try {
     }
     $previous=Select-PreviousStableRelease @((TestRelease '1.9.0'),(TestRelease '1.9.2'),(TestRelease '1.9.3'),(TestRelease '1.9.4'),(TestRelease '1.9.2' $true),(TestRelease '1.9.2' $false $true)) '1.9.3' 'owner/repo'
     Assert-True ($previous.version -eq '1.9.2' -and $previous.hash -eq ('a'*64)) 'Rollback chooses latest older verified stable package, never current or newer'
+    $skipPath=Join-Path $root 'skip.json'
+    Save-SkippedVersion '2.0.0'
+    Assert-True ((Test-SkippedVersion '2.0.0' $false) -and -not (Test-SkippedVersion '2.0.1' $false) -and -not (Test-SkippedVersion '2.0.0' $true)) 'Skip suppresses only that version during automatic checks'
+    $budget=@(Get-AutoRepairBudget @(4999,5000,5001,8000,8600,8700) 8600)
+    Assert-True ($budget.Count -eq 3 -and $budget[0] -eq 5001) 'Rolling one-hour budget excludes expired and future timestamps'
+    $duration=New-HealthState
+    Update-OutageDuration $duration ([pscustomobject]@{diagnostic=@{state='api'}}) 1000
+    Update-OutageDuration $duration ([pscustomobject]@{diagnostic=@{state='api'}}) 1040
+    Update-OutageDuration $duration ([pscustomobject]@{diagnostic=@{state='healthy'}}) 1080
+    Assert-True ($duration.lastOutageSeconds -eq 80 -and $duration.closedOutages -eq 1 -and $duration.outageStartedAt -eq 0) 'Observed outage interval is measured once'
+    Assert-True ((Get-WorkerTimeoutAction 'Route' 51) -eq 'terminate_read_only' -and (Get-WorkerTimeoutAction 'Recover' 181) -eq 'quarantine' -and (Get-WorkerTimeoutAction 'Check' 30) -eq 'wait') 'Watchdog never kills potentially mutating repairs'
+    [IO.File]::WriteAllText((Join-Path $root 'proxy-recovery.log'),"[error] example failure`n[check] check completed`nUpdate: applied",$utf8)
+    Assert-True (@(Get-FilteredEvents 'error').Count -eq 1 -and @(Get-FilteredEvents 'update').Count -eq 1 -and @(Get-FilteredEvents 'all').Count -eq 3) 'Log filters separate structured and legacy event categories'
+    $mcpKey=New-McpKey
+    Assert-True ($mcpKey -cmatch '^[a-f0-9]{64}$' -and ([IO.File]::ReadAllText($mcpKeyPath) -notmatch [regex]::Escape($mcpKey))) 'MCP key is random hex and encrypted on disk'
+    $oldEnv=$env:GEMINI_PROXY_FIX_MCP_KEY
+    try {
+        $env:GEMINI_PROXY_FIX_MCP_KEY=$mcpKey
+        Assert-True (-not (Test-McpAccess)) 'MCP disabled by default even with valid key'
+        Write-McpSettings $true $false
+        Assert-True ((Test-McpAccess) -and -not (Test-McpAccess $true)) 'Verified key permits diagnostics but not repair'
+        Write-McpSettings $true $true
+        Assert-True (Test-McpAccess $true) 'Repair requires separate permission'
+        [void](New-McpKey)
+        Assert-True (-not (Test-McpAccess)) 'Rotating key immediately revokes old clients'
+        Install-McpAdapter
+        Assert-True (Test-Path -LiteralPath $mcpAdapterPath) 'MCP adapter is installed from embedded source'
+        [void](Get-Ast 'gemini-proxy-mcp.ps1')
+        $embedded=Get-Content -LiteralPath $mcpAdapterPath -Raw -Encoding UTF8
+        $standalone=Get-Content -LiteralPath (Join-Path $PSScriptRoot 'gemini-proxy-mcp.ps1') -Raw -Encoding UTF8
+        Assert-True (($embedded.TrimEnd() -replace '\r') -eq ($standalone.TrimEnd() -replace '\r')) 'Embedded adapter matches reviewed source'
+        # Run stdio protocol in an isolated local-app-data directory to test discovery and key rejection.
+        $isolated=Join-Path $root 'mcp-test';$isolatedRoot=Join-Path $isolated 'AGUnlocker'
+        [void](New-Item -ItemType Directory -Path $isolatedRoot -Force)
+        Copy-Item -LiteralPath $mcpSettingsPath,$mcpKeyPath -Destination $isolatedRoot
+        $info=[Diagnostics.ProcessStartInfo]::new()
+        $info.FileName=Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        $info.Arguments='-NoProfile -NonInteractive -File "'+$mcpAdapterPath+'"'
+        $info.UseShellExecute=$false;$info.RedirectStandardInput=$true;$info.RedirectStandardOutput=$true;$info.RedirectStandardError=$true;$info.CreateNoWindow=$true
+        $info.EnvironmentVariables['LOCALAPPDATA']=$isolated
+        $info.EnvironmentVariables['GEMINI_PROXY_FIX_MCP_KEY']=(Read-McpKey)
+        $process=[Diagnostics.Process]::Start($info)
+        try {
+            $process.StandardInput.WriteLine('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}')
+            $process.StandardInput.WriteLine('{"jsonrpc":"2.0","id":2,"method":"tools/list"}')
+            $process.StandardInput.WriteLine('{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"proxy_recover","arguments":{}}}')
+            $process.StandardInput.Close()
+            $output=$process.StandardOutput.ReadToEndAsync();$errors=$process.StandardError.ReadToEndAsync()
+            if(-not $process.WaitForExit(20000)){ $process.Kill();throw 'MCP protocol test timed out' }
+            $responses=@($output.Result -split '\r?\n' | Where-Object {$_} | ForEach-Object {$_|ConvertFrom-Json})
+            Assert-True ($responses.Count -eq 3 -and $responses[0].result.protocolVersion -eq '2025-11-25' -and @($responses[1].result.tools).Count -eq 3 -and $responses[2].result.isError) 'MCP stdio handshake and tool list work; repair without confirmation is denied'
+        }finally{$process.Dispose()}
+    }finally{$env:GEMINI_PROXY_FIX_MCP_KEY=$oldEnv}
     # Compile the actual C# WinForms renderer and exercise its type construction.
     $source = Get-Content -LiteralPath 'proxy-recovery-tray.ps1' -Raw -Encoding UTF8
     $match = [regex]::Match($source, '(?s)\$rendererSource = @''\r?\n(.*?)\r?\n''@')
@@ -237,6 +304,14 @@ try {
     $flagImage=New-CountryFlagImage 'FI'
     Assert-True ($flagImage.Width -eq 48 -and $flagImage.Height -eq 30) 'Native flag bitmap renders even without Windows flag emoji support'
     $flagImage.Dispose()
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'proxy-recovery-tray.ps1'),(Join-Path $PSScriptRoot 'github-update.ps1') -Destination $root
+    $launcherSource=Get-Content -LiteralPath (Join-Path $PSScriptRoot 'launcher.cs') -Raw
+    Add-Type -TypeDefinition $launcherSource -Language CSharp -ReferencedAssemblies 'System.dll','System.Windows.Forms.dll' -OutputAssembly $launcherPath -OutputType WindowsApplication | Out-Null
+    Write-InstallManifest
+    Assert-True (@(Get-InstallIntegrity | Where-Object {-not $_.ok}).Count -eq 0) 'Installed component hash, version and owned task checks pass'
+    Add-Content -LiteralPath (Join-Path $root 'github-update.ps1') '# simulated modification'
+    Assert-True (@(Get-InstallIntegrity | Where-Object {$_.name -eq 'files' -and -not $_.ok}).Count -eq 1) 'Self-check detects changed installed file'
+
     # Exercise history rendering against native WinForms controls without showing a window.
     $form = New-Object Windows.Forms.Form
     $a = New-Object Windows.Forms.Panel; $a.Size = [Drawing.Size]::new(652,80)
