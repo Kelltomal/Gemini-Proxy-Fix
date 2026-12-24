@@ -267,7 +267,7 @@ class TrayContract(unittest.TestCase):
         for label in ("function Show-Dashboard", "function Get-InstallIntegrity", "function Wait-TrayReady", "function Show-Onboarding", "function Get-FilteredEvents"):
             self.assertIn(label,self.s)
         self.assertTrue(Path('installer.cs').is_file())
-        self.assertIn('GeminiProxyFixPayload',Path('installer.cs').read_text())
+        self.assertIn('GeminiProxyFixPayload',Path('installer.cs').read_text(encoding='utf-8-sig'))
     def test_v2_skip_exact_version(self):
         updater=Path('github-update.ps1').read_text(encoding='utf-8-sig')
         self.assertIn("function Test-SkippedVersion",updater)
