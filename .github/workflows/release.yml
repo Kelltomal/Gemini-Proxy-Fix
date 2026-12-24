@@ -1,21 +1,40 @@
-name: Release Gemini Proxy Fix
+name: Test and release Gemini Proxy Fix
 on:
   push:
+    branches:
+      - main
     tags:
       - 'v*'
+  pull_request:
+  workflow_dispatch:
 permissions:
-  contents: write
+  contents: read
 jobs:
-  publish:
-    runs-on: ubuntu-latest
+  windows-checks:
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Check source structure
-        run: python3 check_structure.py
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Static structure checks
+        run: python check_structure.py
+      - name: Windows PowerShell 5.1 behavior and renderer
+        shell: powershell
+        run: .\test_windows.ps1
+  publish:
+    needs: windows-checks
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
       - name: Build release archive
         shell: bash
         run: |
           set -euo pipefail
+          python3 check_structure.py
           python3 build-release.py "$GITHUB_REF_NAME" "$GITHUB_REPOSITORY"
       - name: Publish tagged release
         env:
@@ -23,4 +42,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          gh release create "$GITHUB_REF_NAME" "dist/Gemini-Proxy-Fix-$GITHUB_REF_NAME.zip" --verify-tag --title "Gemini Proxy Fix $GITHUB_REF_NAME" --generate-notes
+          if gh release view "$GITHUB_REF_NAME" &>/dev/null; then
+            echo "Release already published; leaving its assets unchanged."
+          else
+            gh release create "$GITHUB_REF_NAME" "dist/Gemini-Proxy-Fix-$GITHUB_REF_NAME.zip" --verify-tag --title "Gemini Proxy Fix $GITHUB_REF_NAME" --generate-notes
+          fi
