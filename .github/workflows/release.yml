@@ -7,6 +7,11 @@ on:
       - 'v*'
   pull_request:
   workflow_dispatch:
+    inputs:
+      publish_release:
+        description: Publish the verified version from main
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -46,7 +51,7 @@ jobs:
           if-no-files-found: error
   publish:
     needs: windows-checks
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release && github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -62,8 +67,26 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if gh release view "$GITHUB_REF_NAME" &>/dev/null; then
+          version=$(python3 -c 'import json; print(json.load(open("version.json"))["version"])')
+          tag="v$version"
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            test "$tag" = "$GITHUB_REF_NAME"
+            target=(--verify-tag)
+          else
+            test "$GITHUB_REF" = refs/heads/main
+            target=(--target "$GITHUB_SHA")
+          fi
+          if gh release view "$tag" &>/dev/null; then
             echo "Release already published; leaving its assets unchanged."
           else
-            gh release create "$GITHUB_REF_NAME" "dist/Gemini-Proxy-Fix-$GITHUB_REF_NAME.zip" "dist/Gemini-Proxy-Fix-Setup-$GITHUB_REF_NAME.exe" --verify-tag --title "Gemini Proxy Fix $GITHUB_REF_NAME" --generate-notes
+            zip="dist/Gemini-Proxy-Fix-$tag.zip"
+            setup="dist/Gemini-Proxy-Fix-Setup-$tag.exe"
+            test -f "$zip" && test -f "$setup"
+            sha256sum "$zip" "$setup"
+            if [[ "$tag" == v2.0.0 ]]; then
+              notes="Unified diagnostics dashboard, Windows setup EXE, component self-check, startup verification, first-run setup, update skip, observed outage intervals, log filters, restart budget, watchdog and critical notification shortcuts. Optional local MCP with DPAPI-protected keys, separate repair consent and copyable config. See [MCP setup and security](https://github.com/$GITHUB_REPOSITORY/blob/main/MCP.md) and [AI skill](https://github.com/$GITHUB_REPOSITORY/blob/main/SKILL.md). Windows CI passed, including the embedded installer payload and simulated MCP calls. Actual VPN and installation on a user PC remain to be checked. Setup EXE is unsigned."
+              gh release create "$tag" "$zip" "$setup" "${target[@]}" --title "Gemini Proxy Fix $version" --notes "$notes" --generate-notes --latest
+            else
+              gh release create "$tag" "$zip" "$setup" "${target[@]}" --title "Gemini Proxy Fix $version" --generate-notes --latest
+            fi
           fi
